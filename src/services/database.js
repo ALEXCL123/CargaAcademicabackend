@@ -5,6 +5,7 @@ export const fail = (status, code, message) => { throw new HttpError(status, cod
 export const invalid = (message) => fail(422, 'INVALID_DATA', message);
 export const conflict = (message) => fail(409, 'ACADEMIC_CONFLICT', message);
 export const notFound = (message = 'No se encontró el registro.') => fail(404, 'NOT_FOUND', message);
+export const protectImportedSchedule = async () => conflict('La carga y los horarios se generan desde un horario Word confirmado. Usa el flujo de Horarios.');
 export const rows = async (sql, bind = [], transaction) => (await db.query(sql, { bind, transaction }))[0];
 export const one = async (sql, bind = [], transaction) => (await rows(sql, bind, transaction))[0];
 export const localDepartmentId = async (tx) => (await one(`SELECT id FROM public.departamento_academico
@@ -23,7 +24,9 @@ export const idOf = (value) => {
 export const periodOf = async (id, transaction, writable = false) => {
   const period = await one(`SELECT id, anio, numero AS semestre, fecha_inicio AS inicio, fecha_fin AS fin,
     CASE WHEN estado='FINALIZADO' THEN 'CERRADO' ELSE 'ABIERTO' END AS estado,
-    activo, carga_completa, encabezado FROM public.periodo_academico WHERE id=$1`, [idOf(id)], transaction);
+    activo, carga_completa, encabezado,horario_estado,carga_generada_en,
+    EXISTS(SELECT 1 FROM public.horario_importacion i WHERE i.periodo_id=periodo_academico.id) horario_importado
+    FROM public.periodo_academico WHERE id=$1`, [idOf(id)], transaction);
   if (!period) notFound('No se encontró el período.');
   if (writable && period.estado !== 'ABIERTO') conflict('El período está cerrado.');
   return period;

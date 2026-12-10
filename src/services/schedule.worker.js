@@ -12,7 +12,7 @@ const causes = [];
 const candidates = scoped.assignments.map((a) => {
   const groups = [...new Set(a.ofertas.map((o) => o.grupo_id))].map((id) => ctx.grupos.find((g) => g.id === id));
   const teacher=ctx.docentes.find((d) => d.id===a.docente_periodo_id);
-  const active=(d) => d?.activo && d.situacion==='DOCENCIA';
+  const active=(d) => d?.activo && !d.suspendido && d.situacion==='DOCENCIA';
   const invalidData=!groups.length || groups.some((g) => !g) || !Number.isInteger(a.horas) || a.horas<=0;
   const unauthorized=a.modalidad==='FUSION' && (!a.fusion_habilitada || !a.fusion_pdf);
   const invalidStaff=!active(teacher) || teacher.tipo==='JP' ||
@@ -103,10 +103,17 @@ for (const a of scoped.cross) {
 for (const item of pending.filter((a) => !causes.some((c) => c.id===a.id))) {
   causes.push({ id:item.id,motivo:exhausted ? 'La búsqueda alcanzó su límite de tiempo.' : 'No hubo suficientes intervalos sin cruces de grupo, docente o aula.' });
 }
+for (const a of scoped.suspended) {
+  const programadas=scoped.fixed.filter(s=>s.asignacion_id===a.id).reduce((sum,s)=>sum+s.fin-s.inicio,0);
+  if (programadas<a.horas) {
+    pending.push({id:a.id,programadas,faltan:a.horas-programadas});
+    causes.push({id:a.id,motivo:'Docente suspendido en el semestre. Se conservan sus sesiones guardadas y no se generan nuevas.'});
+  }
+}
 const scopeIds = new Set(scoped.groups.map((g) => g.id));
 const unassigned = ctx.ofertas.filter((o) => scopeIds.has(o.grupo_id) && !o.asignacion_id).length;
 const status = exhausted ? 'TIEMPO_AGOTADO' : pending.length || causes.length || pendingTutoring.length || unassigned ? 'PARCIAL' : 'COMPLETA';
-const avance = [...scoped.assignments,...scoped.cross].map((a) => {
+const avance = [...scoped.assignments,...scoped.cross,...scoped.suspended].map((a) => {
   const programadas=[...scoped.fixed,...result].filter((s) => s.asignacion_id===a.id).reduce((sum,s) => sum+s.fin-s.inicio,0);
   return { id:a.id,requeridas:a.horas,programadas,faltan:Math.max(0,a.horas-programadas) };
 });

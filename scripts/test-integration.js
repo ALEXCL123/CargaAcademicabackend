@@ -9,8 +9,10 @@ import request from 'supertest';
 import ExcelJS from 'exceljs';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { env } from '../src/config/env.js';
+import {makeWord} from '../test/fixtures/word.js';
 
 const name = 'carga_pruebas_' + randomBytes(5).toString('hex');
+const configuredDb = { ...env.db };
 const connection = new Sequelize(env.db.name,env.db.user,env.db.password,{
   host:env.db.host, port:env.db.port, dialect:'postgres', logging:false,
 });
@@ -47,7 +49,16 @@ const createPdf=async (title,width) => {
 };
 
 test('Flujo integrado con PostgreSQL, API y archivos',async (t) => {
-  t.after(() => db.close());
+  t.after(async () => {
+    await db.close();
+    const cleanup = new Sequelize(configuredDb.name,configuredDb.user,configuredDb.password,{
+      host:configuredDb.host,port:configuredDb.port,dialect:'postgres',logging:false,
+    });
+    try {
+      await cleanup.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid()',{bind:[name]});
+      await cleanup.query(`DROP DATABASE IF EXISTS "${name}"`);
+    } finally { await cleanup.close(); }
+  });
   const baseline = await readFile(new URL('../migrations/001_esquema.sql', import.meta.url), 'utf8');
   await db.query(baseline);
   await db.query('INSERT INTO public.departamento_academico(nombre) VALUES($1)', { bind: ['Departamento preexistente'] });
@@ -77,7 +88,7 @@ test('Flujo integrado con PostgreSQL, API y archivos',async (t) => {
     assert.equal(login.status,200);
     assert.match(login.headers['set-cookie'][0],/HttpOnly.*SameSite=Strict/);
     const cookie=login.headers['set-cookie'][0].split(';')[0];
-    assert.deepEqual(await get('/auth/me'),{usuario:'operador_pruebas'});
+    assert.deepEqual(await get('/auth/me'),{usuario:'operador_pruebas',nombre_completo:'Operador de pruebas'});
     await post('/auth/logout',{},204);
     await check(raw.get('/api/auth/me').set('Cookie',cookie),401);
     await post('/auth/login',{usuario:'operador_pruebas',password:secret},200);
@@ -321,7 +332,7 @@ test('Flujo integrado con PostgreSQL, API y archivos',async (t) => {
     const p=await post('/periodos',{nombre:'2042-II'});
     const prefix='/periodos/'+p.id;
     const fields={periodo_id:p.id,carrera_id:eiib.id,plan:'Nueva 2042',codigo:'test-malla',nombre:'Prueba de malla',
-      ciclo:3,creditos:2.5,teoria:3,practica:1,ofertada:true};
+      ciclo:3,creditos:3,teoria:3,practica:1,ofertada:true};
     const subject=await post('/catalogos/asignaturas/ficha',fields);
     assert.equal(subject.horas,null);
     await post('/catalogos/asignaturas/ficha',fields,409);
@@ -384,7 +395,7 @@ test('Flujo integrado con PostgreSQL, API y archivos',async (t) => {
       return (await get(reportBase+'/carga')).ofertas.find((o) => o.asignatura_id===subject.id);
     };
     const first=await create('EI703','Matemática andina',4,3);
-    const second=await create('AEI22','Matemática creativa lúdica pedagógica',3.5,2);
+    const second=await create('AEI22','Matemática creativa lúdica pedagógica',4,2);
     const third=await create('AEI82','Didáctica en ciencia y tecnología',4,8);
     const assign=(offers,extra={}) => ({docente_periodo_id:teacher.ficha.id,modalidad:'REGULAR',oferta_ids:offers.map((o) => o.id),...extra});
     const firstAssignment=await post(reportBase+'/carga',assign([first],{horas_asignadas:20}));
@@ -414,7 +425,7 @@ test('Flujo integrado con PostgreSQL, API y archivos',async (t) => {
     };
     const original=await checkReport([5,5,5],15);
     assert.equal(original.sheet.getCell('H6').value,4);
-    assert.equal(original.sheet.getCell('H7').value,3.5);
+    assert.equal(original.sheet.getCell('H7').value,4);
     assert.equal(original.sheet.getCell('F6').value,'III');
     assert.equal(original.sheet.getCell('F8').value,'VIII');
     assert.match(original.sheet.getCell('O6').value,/Resolución/);
@@ -501,9 +512,8 @@ test('Flujo integrado con PostgreSQL, API y archivos',async (t) => {
     const term='/periodos/'+externalPeriod.id;
     const initial={nombres:'Mg. Luis',apellidos:'Prueba Externa',identificacion:'00000871',departamento_id:basic.id,
       periodo_id:externalPeriod.id,carrera_id:cpg.id};
-    await post(url,{...initial,carrera_id:''},422);
     const saved=await post(url,initial);
-    assert.match((await post(url,{...initial,identificacion:' 00000871 '},409)).message,/persona registrada con ese DNI/);
+    assert.equal((await post(url,{...initial,identificacion:' 00000871 '},409)).message,'El docente ya existe');
     const edited=await put(url+'/'+saved.id,{...initial,apellidos:'Prueba Externa Editada'});
     assert.deepEqual([edited.id,edited.nombre_completo,edited.departamento_id],[saved.id,'Mg. Luis Prueba Externa Editada',basic.id]);
     const filtered=async (id) => (await get(url+'?q=Prueba%20Externa&departamento_id='+basic.id+'&periodo_id='+id)).items;
@@ -727,5 +737,310 @@ test('Flujo integrado con PostgreSQL, API y archivos',async (t) => {
     assert.equal(remaining.ofertas.find((o) => o.id===partner.id).asignacion_id,null);
     assert.equal(remaining.docentes.find((d) => d.id===fusionAssignment.docente_periodo_id).horas_asignadas,8);
     assert.equal((await get('/catalogos/asignaturas/'+partner.asignatura_id)).id,partner.asignatura_id);
+  });
+  await run('suspensión semestral externa, sesiones fijas y eliminación transaccional con impacto',async()=>{
+    const url='/catalogos/docentes-externos';
+    const basic=(await get('/catalogos/departamentos?ambito=externo')).items.find(d=>d.nombre==='Ciencias Básicas');
+    const term=await post('/periodos',{nombre:'2060-I'});
+    const next=await post('/periodos',{nombre:'2060-II'});
+    const base='/periodos/'+term.id, historical='/periodos/'+next.id;
+    const fields={periodo_id:term.id,carrera_id:eiib.id,plan:planE.codigo,codigo:'EXT-LIFECYCLE',nombre:'Clase externa de prueba',
+      ciclo:3,creditos:4,teoria:2,practica:2,laboratorio:0,ofertada:true};
+    const subject=await post('/catalogos/asignaturas/ficha',fields);
+    await put('/catalogos/asignaturas/ficha/'+subject.id,{...fields,periodo_id:next.id});
+    const otherSubject=await post('/catalogos/asignaturas/ficha',{...fields,codigo:'EXT-OTHER',nombre:'Clase que se conserva',ciclo:5});
+    const firstOffer=(await get(base+'/carga')).ofertas.find(o=>o.asignatura_id===subject.id);
+    const nextOffer=(await get(historical+'/carga')).ofertas.find(o=>o.asignatura_id===subject.id);
+    const otherOffer=(await get(base+'/carga')).ofertas.find(o=>o.asignatura_id===otherSubject.id);
+    const person={nombres:'Mg. Ciclo',apellidos:'Externo',departamento_id:basic.id,carrera_id:eiib.id,periodo_id:term.id};
+    const teacher=await post(url,{...person,oferta_id:firstOffer.id});
+    await put(url+'/'+teacher.id,{...person,periodo_id:next.id,oferta_id:nextOffer.id});
+    const other=await post(url,{...person,nombres:'Mg. Otra',apellidos:'Persona',oferta_id:otherOffer.id});
+    const read=async period=>(await get(url+'?periodo_id='+period)).items.find(d=>d.id===teacher.id);
+    const profile=await read(term.id);
+    const assignment=profile.clases[0].asignacion_id;
+    const original=await post(base+'/propuesta',{alcance:'EIIB'},200);
+    await post(base+'/aplicar-propuesta',original,200);
+    const saved=(await get(base+'/horario')).sesiones.filter(s=>s.asignacion_id===assignment);
+    assert.ok(saved.length);
+    const path=url+'/'+teacher.id+'/suspension';
+    await put(path,{periodo_id:term.id,suspendido:'true'},422);
+    await put(path,{periodo_id:term.id,suspendido:true});
+    assert.equal((await read(term.id)).suspendido,true);
+    assert.equal((await read(next.id)).suspendido,false);
+    assert.deepEqual((await read(term.id)).clases,profile.clases);
+    assert.deepEqual((await get(base+'/horario')).sesiones.filter(s=>s.asignacion_id===assignment),saved);
+    await post(base+'/aplicar-propuesta',original,409);
+    await post(base+'/horario/clases-externas',{docente_periodo_id:profile.ficha_id,oferta_ids:[firstOffer.id]},422);
+    await post(base+'/horario',{tipo:'CLASE',asignacion_id:assignment,ambiente_id:saved[0].ambiente_id,dia:5,inicio:7,fin:8},422);
+    await put(url+'/'+teacher.id,{...person,nombres:'Mg. Ciclo Editado',suspendido:false});
+    assert.equal((await read(term.id)).suspendido,true);
+    const partial=await post(base+'/propuesta',{alcance:'TODAS'},200);
+    assert.ok(!partial.sesiones.some(s=>s.asignacion_id===assignment));
+    await post(base+'/aplicar-propuesta',partial,200);
+    assert.deepEqual((await get(base+'/horario')).sesiones.filter(s=>s.asignacion_id===assignment),saved.map(s=>({...s,nombres:'Mg. Ciclo Editado'})));
+    await put(path,{periodo_id:term.id,suspendido:false});
+    const reactivated=await post(base+'/propuesta',{alcance:'EIIB'},200);
+    assert.ok(reactivated.sesiones.some(s=>s.asignacion_id===assignment));
+    const nextProposal=await post(historical+'/propuesta',{alcance:'EIIB'},200);
+    await post(historical+'/aplicar-propuesta',nextProposal,200);
+    await post(historical+'/carga-completa',{},200);
+    await post(historical+'/cerrar',{},200);
+    const target=url+'/'+teacher.id, preview=await get(target+'/impacto-eliminacion');
+    assert.equal(preview.fichas.length,2);
+    assert.equal(preview.asignaciones.length,2);
+    assert.ok(preview.periodos.some(p=>p.id===next.id && p.estado==='FINALIZADO'));
+    assert.ok(preview.bloques.length>=2);
+    assert.equal((await get(target)).id,teacher.id); // Consultar/cancelar no elimina.
+    await put(target,{...person,nombres:'Mg. Cambió el impacto'});
+    await remove(target,{revision:preview.revision},409);
+    const confirmed=await get(target+'/impacto-eliminacion');
+    const otherSessions=(await get(base+'/horario')).sesiones.filter(s=>s.docente_id===other.id);
+    await remove(target,{revision:confirmed.revision});
+    const [[counts]]=await db.query(`SELECT
+      (SELECT count(*)::int FROM public.docente WHERE id=$1) docente,
+      (SELECT count(*)::int FROM public.docente_periodo WHERE docente_id=$1) fichas,
+      (SELECT count(*)::int FROM public.asignacion_carga WHERE docente_id=$1) asignaciones,
+      (SELECT count(*)::int FROM public.sesion_horario WHERE docente_id=$1) sesiones,
+      (SELECT count(*)::int FROM public.ocupacion_docente WHERE docente_id=$1) ocupaciones`,{bind:[teacher.id]});
+    assert.deepEqual(Object.values(counts),[0,0,0,0,0]);
+    assert.equal((await get(url+'/'+other.id)).id,other.id);
+    assert.equal((await get('/catalogos/asignaturas/'+subject.id)).id,subject.id);
+    assert.equal((await get('/catalogos/departamentos/'+basic.id)).id,basic.id);
+    assert.equal((await get('/catalogos/carreras/'+eiib.id)).id,eiib.id);
+    assert.deepEqual((await get(base+'/horario')).sesiones.filter(s=>s.docente_id===other.id),otherSessions);
+    for (const periodUrl of [base,historical]) {
+      const schedule=await get(periodUrl+'/horario');
+      assert.ok(!schedule.docentes.some(d=>d.docente_id===teacher.id));
+      assert.ok(!schedule.sesiones.some(s=>s.docentes.includes(teacher.id)));
+      assert.equal(schedule.ofertas.find(o=>o.asignatura_id===subject.id).asignacion_id,null);
+    }
+    const internal=(await list('docentes')).items[0];
+    await check(api.get('/api'+url+'/'+internal.id+'/impacto-eliminacion'),404);
+    await remove(url+'/'+internal.id,{revision:confirmed.revision},404);
+  });
+  await run('docentes únicos por DNI o identidad sin DNI, incluidos inactivos y solicitudes simultáneas',async()=>{
+    const term=await post('/periodos',{nombre:'2062-I'});
+    const path='/periodos/'+term.id+'/personal';
+    const fields={nombres:'Mg. Única',apellidos:'Validación Personal',identificacion:'00123456',tipo:'NOMBRADO',
+      jornada:32,situacion:'DOCENCIA',categoria:'Principal',codigo_personal:'N',carrera_referencia_id:eiib.id};
+    const person=await post(path,fields);
+    assert.equal((await post(path,{...fields,nombres:'Nombre distinto'},409)).message,'El docente ya existe');
+    assert.equal((await post('/catalogos/docentes/comprobar-duplicado',{...fields,identificacion:' 0012 3456 '},409)).message,'El docente ya existe');
+    await post('/catalogos/docentes/comprobar-duplicado',{...fields,id:person.persona.id},200);
+    assert.equal((await put(path+'/'+person.persona.id,fields)).persona.id,person.persona.id);
+    for (const nombres of [' ÚNICA  ','Lic. Única','Dr. Única','Dra. Mg. Única']) {
+      assert.equal((await post(path,{...fields,nombres,apellidos:' VALIDACIÓN   PERSONAL ',identificacion:''},409)).message,'El docente ya existe');
+    }
+    const inactive=await cat('docentes',{nombres:'Dr. Persona',apellidos:'Inactiva Conservada',identificacion:'00002222',activo:false});
+    assert.equal((await post(path,{...fields,nombres:'Persona',apellidos:'Inactiva Conservada',identificacion:''},409)).message,'El docente ya existe');
+    assert.equal((await cat('docentes',{nombres:'Otra',apellidos:'Persona',identificacion:'00002222'},409)).message,'El docente ya existe');
+    await put(path+'/'+person.persona.id,{...fields,nombres:'Persona',apellidos:'Inactiva Conservada',identificacion:''},409);
+    assert.equal((await get('/catalogos/docentes/'+inactive.id)).activo,false);
+
+    for (const identificacion of ['', '00009999']) {
+      const candidate={...fields,nombres:'Lic. Simultánea',apellidos:identificacion ? 'Con Documento Simultáneo' : 'Sin Documento Simultáneo',identificacion};
+      const results=await Promise.all([api.post('/api'+path).send(candidate),
+        api.post('/api'+path).send({...candidate,nombres:'Dra. Simultánea'})]);
+      assert.deepEqual(results.map(r=>r.status).sort(),[201,409]);
+      assert.equal(results.find(r=>r.status===409).body.message,'El docente ya existe');
+      const [[count]]=await db.query('SELECT count(*)::int total FROM public.docente WHERE apellidos=$1',{bind:[candidate.apellidos]});
+      assert.equal(count.total,1);
+    }
+    // Simula duplicados históricos: se detectan, pero nunca se borran ni combinan.
+    const [legacy]=await db.query(`INSERT INTO public.docente(nombres,apellidos,nombre_completo,activo)
+      VALUES ('Mg. Histórica','Duplicada','Mg. Histórica Duplicada',true),
+        ('Dra. HISTÓRICA','DUPLICADA','Dra. HISTÓRICA DUPLICADA',false) RETURNING id`);
+    await post(path,{...fields,nombres:'Histórica',apellidos:'Duplicada',identificacion:''},409);
+    const [[preserved]]=await db.query('SELECT count(*)::int total FROM public.docente WHERE id=ANY($1::bigint[])',{bind:[legacy.map(p=>p.id)]});
+    assert.equal(preserved.total,2);
+  });
+  await run('eliminación real del docente, impacto, concurrencia y conservación de registros compartidos',async()=>{
+    const term=await post('/periodos',{nombre:'2063-I'}), next=await post('/periodos',{nombre:'2063-II'});
+    const base='/periodos/'+term.id, other='/periodos/'+next.id;
+    const fields={periodo_id:term.id,carrera_id:eiib.id,plan:planE.codigo,codigo:'DEL-DOCENTE',nombre:'Asignatura conservada',
+      ciclo:3,creditos:4,teoria:2,practica:2,laboratorio:0,ofertada:true};
+    const subject=await post('/catalogos/asignaturas/ficha',fields);
+    await put('/catalogos/asignaturas/ficha/'+subject.id,{...fields,periodo_id:next.id});
+    const partner=await post('/catalogos/asignaturas/ficha',{...fields,codigo:'DEL-PAREJA',nombre:'Pareja conservada',ciclo:1});
+    const ownOffers=(await get(base+'/carga')).ofertas.filter(o=>[subject.id,partner.id].includes(o.asignatura_id));
+    const nextOffer=(await get(other+'/carga')).ofertas.find(o=>o.asignatura_id===subject.id);
+    const profile={nombres:'Dra. Eliminación',apellidos:'Interna Prueba',tipo:'NOMBRADO',jornada:32,situacion:'DOCENCIA',carrera_referencia_id:eiib.id};
+    const teacher=await post(base+'/personal',profile);
+    const jp=await put(other+'/personal/'+teacher.persona.id,{...profile,tipo:'JP',carrera_reporte_id:eiib.id,horas_cumplimiento:32});
+    const activity=await cat('actividades-jp',{docente_periodo_id:jp.ficha.id,descripcion:'Actividad que se elimina',horas:2});
+    const remaining=await post(other+'/personal',{...profile,nombres:'Mg. Conservación',apellidos:'Otra Persona'});
+    const authorization=await post(base+'/fusiones',{asignatura_ids:[subject.id,partner.id],resolucion_id:resolution.id,horas_compartidas:4});
+    const assigned=await post(base+'/carga',{docente_periodo_id:teacher.ficha.id,modalidad:'FUSION',fusion_id:authorization.id,oferta_ids:ownOffers.map(o=>o.id)});
+    const shared=await post(other+'/carga',{docente_periodo_id:remaining.ficha.id,modalidad:'REGULAR',oferta_ids:[nextOffer.id],jp_ids:[jp.ficha.id]});
+    const block=await post(base+'/horario',{tipo:'CLASE',asignacion_id:assigned.id,ambiente_id:room.id,dia:1,inicio:7,fin:9});
+    const keptBlock=await post(other+'/horario',{tipo:'CLASE',asignacion_id:shared.id,ambiente_id:room.id,dia:1,inicio:7,fin:9});
+    const snapshot={carga:await get(base+'/carga'),horario:await get(base+'/horario'),institucion:await get('/configuracion')};
+    snapshot.carga.periodo.estado='CERRADO';snapshot.horario.periodo.estado='CERRADO';
+    await db.query("UPDATE public.periodo_academico SET estado='FINALIZADO',encabezado=$2 WHERE id=$1",{bind:[term.id,JSON.stringify(snapshot)]});
+    const target='/catalogos/docentes/'+teacher.persona.id;
+    const preview=await get(target+'/impacto-eliminacion');
+    assert.equal(preview.fichas.length,2);
+    assert.deepEqual(preview.asignaciones.map(a=>a.id).sort(),[assigned.id,activity.id].sort());
+    assert.deepEqual(preview.bloques.map(s=>s.id),[block.id]);
+    assert.deepEqual(preview.participaciones.map(a=>a.id),[shared.id]);
+    assert.deepEqual(preview.periodos.map(p=>p.id),[term.id,next.id]);
+    // Consultar/cancelar no altera ninguna tabla ni el horario.
+    assert.equal((await get(target)).id,teacher.persona.id);
+    assert.deepEqual(await get(base+'/horario'),snapshot.horario);
+    await remove(target,{},409);
+    await put(other+'/personal/'+teacher.persona.id,{...profile,nombres:'Dra. Eliminación Modificada',tipo:'JP',carrera_reporte_id:eiib.id,horas_cumplimiento:32});
+    await remove(target,{revision:preview.revision},409);
+    const confirmed=await get(target+'/impacto-eliminacion');
+    await remove(target,{revision:confirmed.revision});
+    await check(api.get('/api'+target),404);
+    const [[counts]]=await db.query(`SELECT
+      (SELECT count(*)::int FROM public.docente WHERE id=$1) docente,
+      (SELECT count(*)::int FROM public.docente_periodo WHERE docente_id=$1) fichas,
+      (SELECT count(*)::int FROM public.asignacion_carga WHERE docente_id=$1) asignaciones,
+      (SELECT count(*)::int FROM public.sesion_horario WHERE docente_id=$1) sesiones,
+      (SELECT count(*)::int FROM public.ocupacion_docente WHERE docente_id=$1) ocupaciones`,{bind:[teacher.persona.id]});
+    assert.deepEqual(Object.values(counts),[0,0,0,0,0]);
+    assert.ok(!(await list('docentes')).items.some(d=>d.id===teacher.persona.id));
+    const current=await get(other+'/horario');
+    assert.equal(current.asignaciones.find(a=>a.id===shared.id).horas,4);
+    assert.deepEqual(current.asignaciones.find(a=>a.id===shared.id).jp_ids,[]);
+    const saved=current.sesiones.find(s=>s.id===keptBlock.id);
+    assert.ok(saved);
+    assert.deepEqual(saved.docentes,[remaining.persona.id]);
+    for(const url of [base,other]) {
+      const load=await get(url+'/carga'), schedule=await get(url+'/horario');
+      assert.ok(!load.docentes.some(d=>d.docente_id===teacher.persona.id));
+      assert.ok(!schedule.docentes.some(d=>d.docente_id===teacher.persona.id));
+      assert.ok(!schedule.sesiones.some(s=>s.docentes.includes(teacher.persona.id)));
+    }
+    assert.ok((await get(base+'/carga')).ofertas.every(o=>o.asignacion_id==null));
+    for(const course of [subject,partner]) assert.equal((await get('/catalogos/asignaturas/'+course.id)).id,course.id);
+    assert.ok((await get(base+'/fusiones')).some(f=>f.id===authorization.id));
+    assert.equal((await get('/catalogos/docentes/'+remaining.persona.id)).id,remaining.persona.id);
+    assert.equal((await get('/catalogos/carreras/'+eiib.id)).id,eiib.id);
+
+    // El mismo borrado definitivo también admite registros previamente inactivos.
+    const inactive=await cat('docentes',{nombres:'Registro',apellidos:'Inactivo Eliminable',activo:false});
+    const inactivePath='/catalogos/docentes/'+inactive.id;
+    const impact=await get(inactivePath+'/impacto-eliminacion');
+    assert.equal(impact.docente.activo,false);
+    await remove(inactivePath,{revision:impact.revision});
+    await check(api.get('/api'+inactivePath),404);
+  });
+  await run('CSV idempotente conserva diferencias y separa el mismo código entre carreras',async()=>{
+    const {importCourses}=await import('../src/services/course-import.service.js');
+    const term=await post('/periodos',{nombre:'2064-I'});
+    const input={codigo:'CSV-COMPARTIDO',ciclo:'III',nombre:'Curso CSV',escuela_profesional:eiib.nombre,malla:'Nueva CSV',creditos:'3',horas_teoria:'2',horas_practica:'2',horas_laboratorio:'0',no_aplica_laboratorio:true};
+    const records=[input,{...input,ciclo:'IV',escuela_profesional:cpg.nombre}];
+    assert.equal((await importCourses(records,{periodId:term.id,dryRun:true})).insertados.length,2);
+    const first=await importCourses(records,{periodId:term.id});assert.equal(first.insertados.length,2);
+    const again=await importCourses(records,{periodId:term.id});assert.equal(again.insertados.length,0);assert.equal(again.existentes.length,2);
+    const different=await importCourses([{...input,horas_teoria:'3'}],{periodId:term.id});assert.equal(different.diferencias.length,1);
+    const load=await get('/periodos/'+term.id+'/carga');assert.equal(load.asignaciones.length,0);assert.equal(load.ofertas.length,2);
+    assert.deepEqual(load.ofertas.map(o=>o.horas),[4,4]);
+    await assert.rejects(importCourses([{...input,creditos:'3.96'}],{periodId:term.id}),/entero/);
+  });
+  await run('Word: preview, celdas combinadas, fijos, pendientes, especialidades, finalización y carga idempotente',async()=>{
+    const term=await post('/periodos',{nombre:'2065-I'}),base='/periodos/'+term.id;
+    const fields={periodo_id:term.id,carrera_id:eiib.id,plan:'Nueva Word',ciclo:1,creditos:2,teoria:1,practica:1,laboratorio:0,ofertada:true};
+    for(const [codigo,nombre,ciclo] of [['TST1','Curso fijo',1],['TST2','Curso pendiente',1],['TST4','Otro curso pendiente',1],['TST3','Clase previa',3]])await post('/catalogos/asignaturas/ficha',{...fields,codigo,nombre,ciclo});
+    const fixed=await post(base+'/personal',{nombres:'Dr. Fijo',apellidos:'Prueba',tipo:'NOMBRADO',jornada:32,situacion:'DOCENCIA',carrera_referencia_id:eiib.id});
+    const busy=await post(base+'/personal',{nombres:'Mg. Ocupado',apellidos:'Prueba Word',tipo:'CONTRATADO',jornada:32,situacion:'DOCENCIA',carrera_referencia_id:eiib.id,carrera_reporte_id:eiib.id});
+    const offers=(await get(base+'/carga')).ofertas,find=code=>offers.find(o=>o.codigo===code);
+    const previous=await post(base+'/carga',{docente_periodo_id:fixed.ficha.id,modalidad:'REGULAR',oferta_ids:[find('TST1').id]});
+    const occupied=await post(base+'/carga',{docente_periodo_id:busy.ficha.id,modalidad:'REGULAR',oferta_ids:[find('TST3').id]});
+    await post(base+'/horario',{tipo:'CLASE',asignacion_id:occupied.id,ambiente_id:alternate.id,dia:2,inicio:7,fin:9});
+    const classroom=await cat('ambientes',{codigo:'TEST-301',nombre:'Aula Word',ubicacion:'Test',tipo:'AULA'});
+    const word=await makeWord();
+    const upload=()=>api.post('/api'+base+'/importaciones/word?carrera_id='+eiib.id).set('Content-Type','application/vnd.openxmlformats-officedocument.wordprocessingml.document').set('X-Filename','horario-prueba.docx').send(word);
+    const preview=await check(upload(),200);assert.equal(preview.confirmado,false);assert.equal(preview.tablas,1);
+    assert.equal((await check(upload(),200)).id,preview.id);
+    const target=base+'/importaciones/'+preview.id;
+    const confirmed=await post(target+'/confirmar',{},200);
+    assert.equal(confirmed.materias.length,4);assert.equal(confirmed.sesiones.length,4);
+    const matter=code=>confirmed.materias.find(m=>m.origen.codigo===code);
+    assert.equal(matter('TST1').estado,'FIJO');assert.equal(matter('TST2').estado,'PENDIENTE');
+    assert.equal(confirmed.sesiones.find(s=>s.materia_importada_id===matter('TST2').id).ambiente_id,classroom.id);
+    const fixedSession=confirmed.sesiones.find(s=>s.materia_importada_id===matter('TST1').id);
+    await assert.rejects(db.query('UPDATE public.horario_materia SET docente_id=$2 WHERE id=$1',{bind:[matter('TST1').id,busy.persona.id]}),
+      error=>error.original?.code==='55000'||error.parent?.code==='55000');
+    await assert.rejects(db.query("UPDATE public.sesion_horario SET hora_inicio=hora_inicio+interval '1 hour' WHERE id=$1",{bind:[fixedSession.id]}),
+      error=>error.original?.code==='55000'||error.parent?.code==='55000');
+    await post(target+'/confirmar',{},200);assert.equal((await get(target)).sesiones.length,4);
+    await post(base+'/horario-importado/generar-carga',{},409);
+    await post(base+'/horario-importado/finalizar',{},409);
+    await put(target,{resoluciones:{}},409);
+    await put(base+'/materias-importadas/'+matter('TST1').id+'/docente',{docente_id:busy.persona.id},409);
+    const path=base+'/materias-importadas/'+matter('TST2').id+'/docente';
+    await put(path,{docente_id:fixed.persona.id,dia:4,verificar_disponibilidad:true},422);
+    await put(path,{docente_id:busy.persona.id,verificar_disponibilidad:true},409);
+    const specialty=await post('/catalogos/especialidades/nueva',{nombre:'Educación Word'});
+    await put('/catalogos/especialidades/docente/'+fixed.persona.id,{especialidad_ids:[specialty.id]});
+    await put('/catalogos/especialidades/asignatura/'+find('TST2').asignatura_id,{especialidad_ids:[specialty.id]});
+    const candidates=await get(base+'/materias-importadas/'+matter('TST2').id+'/candidatos');
+    assert.equal(candidates.find(c=>c.id===fixed.persona.id).disponible,true);
+    assert.equal(candidates.find(c=>c.id===busy.persona.id).disponible,false);
+    await put(path,{docente_id:fixed.persona.id},422);
+    await put(path,{docente_id:fixed.persona.id,verificar_disponibilidad:true});
+    await put(path,{docente_id:null});assert.equal((await get(target)).materias.find(m=>m.id===matter('TST2').id).estado,'PENDIENTE');
+    await put(path,{docente_id:fixed.persona.id,verificar_disponibilidad:true});
+    await put(base+'/materias-importadas/'+matter('TST4').id+'/docente',{docente_id:fixed.persona.id,verificar_disponibilidad:true});
+    const before=await get(target);
+    assert.ok(before.sesiones.filter(s=>s.tipo==='CLASE').every(s=>s.docente_id===fixed.persona.id));
+    assert.deepEqual(before.sesiones.map(s=>[s.dia,s.hora_inicio,s.hora_fin,s.ambiente_id]),confirmed.sesiones.map(s=>[s.dia,s.hora_inicio,s.hora_fin,s.ambiente_id]));
+    await post(base+'/propuesta',{alcance:'TODAS'},409);
+    await remove(base+'/horario/'+before.sesiones[0].id,{},409);
+    await post(base+'/horario-importado/finalizar',{},200);
+    await assert.rejects(db.query('UPDATE public.horario_materia SET docente_id=$2 WHERE id=$1',{bind:[matter('TST2').id,busy.persona.id]}),
+      error=>error.original?.code==='55000'||error.parent?.code==='55000');
+    await put(path,{docente_id:null},409);
+    const generated=await post(base+'/horario-importado/generar-carga',{},200);
+    assert.equal(generated.asignaciones.length,3);assert.ok(generated.asignaciones.includes(previous.id));
+    assert.deepEqual((await post(base+'/horario-importado/generar-carga',{},200)).asignaciones,generated.asignaciones);
+    const load=await get(base+'/carga');assert.equal(load.docentes.find(d=>d.docente_id===fixed.persona.id).horas_asignadas,6);
+    const pdf=await api.post('/api'+base+'/reportes/horario/EIIB/pdf').send({});assert.equal(pdf.status,200);
+    const excel=await api.get('/api'+base+'/reportes/carga.xlsx');assert.equal(excel.status,200);
+  });
+  await run('créditos enteros en creación, edición, API y exportación sin redondeo',async()=>{
+    const term=await post('/periodos',{nombre:'2055-I'});
+    const fields={periodo_id:term.id,carrera_id:eiib.id,plan:'Nueva créditos enteros',codigo:'CREDITOS-ENTEROS',
+      nombre:'Validación de créditos',ciclo:1,creditos:4,teoria:2,practica:2,laboratorio:0,ofertada:true};
+    for (const creditos of [3.96,'3,96']) {
+      assert.match((await post('/catalogos/asignaturas/ficha',{...fields,creditos},422)).message,/entero/);
+    }
+    const course=await post('/catalogos/asignaturas/ficha',fields);
+    for (const creditos of [3.96,'3,96']) {
+      await put('/catalogos/asignaturas/ficha/'+course.id,{...fields,creditos},422);
+      await cat('asignaturas',{...course,codigo:'CREDITOS-INVALIDOS',creditos},422);
+      await put('/catalogos/asignaturas/'+course.id,{...course,creditos},422);
+      assert.equal(Number((await get('/catalogos/asignaturas/'+course.id)).creditos),4);
+    }
+    const updated=await put('/catalogos/asignaturas/ficha/'+course.id,{...fields,creditos:5});
+    assert.equal(Number(updated.creditos),5);
+    await put('/catalogos/asignaturas/ficha/'+course.id,{...fields,creditos:4});
+    assert.equal(Number((await get('/catalogos/asignaturas/'+course.id)).creditos),4);
+
+    const [[legacy]]=await db.query(`SELECT a.id,a.codigo,a.creditos,o.periodo_id FROM public.asignatura a
+      JOIN public.oferta_curso o ON o.asignatura_id=a.id JOIN public.asignacion_oferta x ON x.oferta_id=o.id
+      JOIN public.periodo_academico p ON p.id=o.periodo_id WHERE p.estado='BORRADOR' AND p.encabezado IS NULL
+      ORDER BY (a.codigo='E01') DESC,o.id LIMIT 1`);
+    assert.ok(legacy,'Se requiere una oferta asignada en un semestre abierto, sin instantánea histórica.');
+    await db.query('UPDATE public.asignatura SET creditos=3.96 WHERE id=$1',{bind:[legacy.id]});
+    try {
+      await assert.rejects(exportLoad(legacy.periodo_id),error=>error.status===422 && error.message.includes(legacy.codigo+' (3.96)'));
+      const [[preserved]]=await db.query('SELECT creditos FROM public.asignatura WHERE id=$1',{bind:[legacy.id]});
+      assert.equal(Number(preserved.creditos),3.96);
+    } finally { await db.query('UPDATE public.asignatura SET creditos=$2 WHERE id=$1',{bind:[legacy.id,legacy.creditos]}); }
+    const book=new ExcelJS.Workbook();
+    await book.xlsx.load(await exportLoad(legacy.periodo_id));
+    for(const sheet of book.worksheets) sheet.eachRow(row=>row.eachCell(cell=>{
+      if(cell.value===legacy.codigo) {
+        const credit=row.getCell(Number(cell.col)+3);
+        assert.equal(credit.type,ExcelJS.ValueType.Number);
+        assert.ok(Number.isInteger(credit.value));
+        assert.equal(credit.numFmt,'0');
+      }
+    }));
   });
 });

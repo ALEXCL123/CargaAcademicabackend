@@ -1,5 +1,8 @@
 import { findCombination, listFusions } from './fusion.service.js';
 import { atomic, conflict, idOf, invalid, localDepartmentId, notFound, one, periodOf, putRow, rows } from './database.js';
+import { protectImportedSchedule } from './database.js';
+import { directedAssignmentId, listDirectedCourses } from './directed-courses.service.js';
+import { contractedLoad, contractedLoadIssue } from './contracted-load.js';
 
 export const getOffers = (period, tx) => rows(`
   SELECT o.id,o.periodo_id,o.grupo_id,o.asignatura_id,g.ciclo,g.seccion,g.turno,
@@ -16,14 +19,20 @@ export const getOffers = (period, tx) => rows(`
   LEFT JOIN public.asignacion_oferta ao ON ao.oferta_id=o.id AND ao.rol='DOCENTE'
   WHERE o.periodo_id=$1 ORDER BY c.codigo,g.ciclo,g.seccion,a.codigo,o.id`,[period],tx);
 
+export const externalTeacherCanTeach = (teacher,career) => teacher.carreras_externas.some(id=>String(id)===String(career));
+
 export const getTeachingStaff = async (period, tx, includeExternal = false) => rows(`
   SELECT d.id, d.periodo_id, d.docente_id, d.tipo, d.categoria, d.codigo_personal, d.condicion, d.carrera_reporte_id,
     d.jornada_semanal AS jornada, CASE WHEN d.situacion='ACTIVO' THEN 'DOCENCIA' ELSE d.situacion END AS situacion,
-    d.carrera_referencia_id,d.minimo_lectivo_excepcional,d.regla_minimo_pendiente,d.referencia_sustento,d.horas_referencia,
+    d.carrera_referencia_id,d.ambas_carreras,
+    CASE WHEN d.ambas_carreras THEN ARRAY(SELECT id FROM public.carrera WHERE codigo IN ('EIIB','CPG'))
+      ELSE array_remove(ARRAY[d.carrera_referencia_id],NULL) END carreras_externas,
+    d.suspendido,d.minimo_lectivo_excepcional,d.regla_minimo_pendiente,d.referencia_sustento,d.horas_referencia,
     d.cargo, d.responsabilidades, d.observaciones, d.resolucion_situacion_id AS documento_id, d.horas_cumplimiento,
-    p.nombre_completo,p.documento_identidad AS identificacion, p.nombres,p.apellidos, p.activo,
+    p.nombre_completo,p.documento_identidad AS identificacion, p.nombres,p.apellidos, p.activo,p.departamento_id,dep.nombre AS departamento,
     c.codigo carrera_reporte,cr.codigo AS carrera_referencia, doc.numero documento_numero, doc.tipo documento_tipo
   FROM public.docente_periodo d JOIN public.docente p ON p.id=d.docente_id
+  LEFT JOIN public.departamento_academico dep ON dep.id=p.departamento_id
   LEFT JOIN public.carrera c ON c.id=d.carrera_reporte_id
   LEFT JOIN public.carrera cr ON cr.id=COALESCE(d.carrera_referencia_id,d.carrera_reporte_id)
   LEFT JOIN public.documento doc ON doc.id=d.resolucion_situacion_id
@@ -46,12 +55,14 @@ const getAssignments = (period, tx) => rows(`
 export const summarizeTeacher = (teacher, assignments, activities) => {
   const jp = teacher.tipo === 'JP';
   const total = assignments.reduce((sum, item) => sum + item.horas, 0);
-  const minimum = !jp && teacher.tipo!=='EXTERNO' && teacher.activo && (teacher.situacion === 'DOCENCIA' || total > 0)
-    ? (teacher.minimo_lectivo_excepcional != null && Number(teacher.minimo_lectivo_excepcional)<=Number(teacher.jornada)/2 && teacher.documento_id && !teacher.regla_minimo_pendiente
-      ? Number(teacher.minimo_lectivo_excepcional) : Number(teacher.jornada) / 2) : null;
+  const contract = contractedLoad(teacher, total);
+  const minimum = !jp && teacher.tipo!=='EXTERNO' && (contract || teacher.jornada!=null) && teacher.activo && (teacher.situacion === 'DOCENCIA' || total > 0)
+    ? (contract?.minimo ?? (teacher.minimo_lectivo_excepcional != null && Number(teacher.minimo_lectivo_excepcional)<=Number(teacher.jornada)/2 && teacher.documento_id && !teacher.regla_minimo_pendiente
+      ? Number(teacher.minimo_lectivo_excepcional) : Number(teacher.jornada) / 2)) : null;
   const directed = assignments.filter((item) => item.modalidad==='DIRIGIDO').reduce((sum,item) => sum + item.horas,0);
   return {
-    ...teacher, asignaciones: assignments, actividades: activities,
+    ...teacher, ...(contract && { maximo: contract.maximo, estado_carga: contract.estado_carga, horas_disponibles: contract.horas_disponibles }),
+    asignaciones: assignments, actividades: activities,
     horas_asignadas: total, horas_regulares:total-directed, horas_dirigidas:directed, minimo: minimum,
     excedente: minimum === null ? null : Math.max(0,total-minimum),
     faltantes: minimum === null ? null : Math.max(0,minimum-total),
@@ -62,29 +73,97 @@ export const summarizeTeacher = (teacher, assignments, activities) => {
 export const teacherHourIssues = (personal) => ({
   pendientes:[
     ...personal.filter((d) => d.horas_referencia!=null && Number(d.horas_referencia)!==d.horas_asignadas && d.tipo!=='JP').map((d) => ({ tipo:'REFERENCIA',id:d.id,docente_id:d.docente_id,motivo:d.nombre_completo+': '+d.horas_referencia+' h de referencia y '+d.horas_asignadas+' h calculadas.' })),
-    ...personal.filter((d) => d.faltantes > 0).map((d) => ({ tipo: 'MINIMO', id: d.id, docente_id:d.docente_id, motivo: `${d.nombre_completo}: faltan ${d.faltantes} h para el mínimo.` })),
+    ...personal.filter((d) => d.faltantes > 0).map((d) => ({ tipo: 'MINIMO', id: d.id, docente_id:d.docente_id, motivo: `${d.nombre_completo}: faltan ${d.faltantes} h para el mínimo${d.tipo==='CONTRATADO' ? ' contratado' : ''}.` })),
   ],
-  avisos:personal.filter((d) => d.jornada!=null && d.horas_asignadas>Number(d.jornada)).map((d) => ({ tipo:'EXCESO',id:d.id,docente_id:d.docente_id,motivo:d.nombre_completo+': '+(d.horas_asignadas-Number(d.jornada))+' h por encima de la jornada.' })),
+  avisos:personal.flatMap((d) => {
+    const limit = d.maximo ?? d.jornada;
+    if (limit == null || d.horas_asignadas <= Number(limit)) return [];
+    const excess = d.horas_asignadas - Number(limit);
+    const limitName = d.tipo==='CONTRATADO' ? 'del máximo contratado' : 'de la jornada';
+    return [{ tipo:'EXCESO', id:d.id, docente_id:d.docente_id, motivo:`${d.nombre_completo}: ${excess} h por encima ${limitName}.` }];
+  }),
 });
 
 export const getLoad = async (periodId, tx, { includeExternal = false } = {}) => {
   const period = await periodOf(periodId,tx);
-  if (period.encabezado?.carga) return period.encabezado.carga;
-  const [ofertas, docentes, raw, actividades, grupos] = await Promise.all([
+  if (!period.horario_importado && period.encabezado?.carga) return period.encabezado.carga;
+  let wordOffersByAssignment=new Map();
+  let [ofertas, docentes, raw, actividades, grupos, dirigidos] = await Promise.all([
     getOffers(period.id,tx), getTeachingStaff(period.id,tx,includeExternal), getAssignments(period.id,tx),
     rows(`SELECT id, docente_periodo_id, descripcion_actividad AS descripcion, horas_semanales AS horas, observaciones
       FROM public.asignacion_carga WHERE periodo_id=$1 AND modalidad='ACTIVIDAD_JP' ORDER BY id`,[period.id],tx),
     rows(`SELECT g.*,p.codigo plan,c.codigo carrera,c.id carrera_id,c.nombre carrera_nombre
       FROM public.grupo_academico g JOIN public.plan_estudio p ON p.id=g.plan_id JOIN public.carrera c ON c.id=p.carrera_id
       WHERE g.periodo_id=$1 ORDER BY c.codigo,g.ciclo,g.seccion`,[period.id],tx),
+    listDirectedCourses(period.id,tx),
   ]);
+  if(period.horario_importado){
+    const linked=await rows(`SELECT DISTINCT m.asignacion_id,x.oferta_id FROM public.horario_materia m
+      LEFT JOIN public.horario_materia_oferta x ON x.materia_id=m.id WHERE m.periodo_id=$1 AND m.asignacion_id IS NOT NULL`,[period.id],tx);
+    const assignmentIds=new Set(linked.filter(item=>item.asignacion_id!=null).map(item=>String(item.asignacion_id)));
+    const offerAssignments=new Map(linked.filter(item=>item.oferta_id!=null).map(item=>[String(item.oferta_id),String(item.asignacion_id)]));
+    const contractedProfiles=new Set(docentes.filter(d=>d.tipo==='CONTRATADO').map(d=>d.id));
+    const wordOfferIds=new Set((await rows(`SELECT x.oferta_id FROM public.horario_materia_oferta x
+      JOIN public.horario_materia m ON m.id=x.materia_id WHERE m.periodo_id=$1`,[period.id],tx)).map(x=>String(x.oferta_id)));
+    const representedAssignments=new Set(ofertas.filter(o=>wordOfferIds.has(String(o.id))).map(o=>o.asignacion_id));
+    const priorIds=new Set(raw.filter(a=>contractedProfiles.has(a.docente_periodo_id) &&
+      !representedAssignments.has(a.id) && a.modalidad!=='ACTIVIDAD_JP').map(a=>a.id));
+    raw=raw.filter(item=>assignmentIds.has(String(item.id))||priorIds.has(item.id));
+    ofertas=ofertas.filter(offer=>offerAssignments.has(String(offer.id))||priorIds.has(offer.asignacion_id))
+      .map(item=>({...item,asignacion_id:offerAssignments.get(String(item.id))??item.asignacion_id}));
+
+    const generated=await rows(`SELECT c.*,m.modalidad,m.origen,m.horas_academicas,
+      g.ciclo grupo_ciclo,g.seccion,g.etiqueta grupo_etiqueta,g.grupo_academico_id,g.malla_referencia,
+      cr.id carrera_id,cr.codigo carrera,cr.nombre carrera_nombre,
+      COALESCE((SELECT json_agg(json_build_object('id',ai.id,'asignatura_id',ai.asignatura_id,'codigo',ai.codigo,
+        'nombre',ai.nombre,'ciclo',ai.ciclo,'creditos',ai.creditos,'teoria',ai.horas_teoria,
+        'practica',ai.horas_practica,'laboratorio',ai.horas_laboratorio) ORDER BY x.orden)
+        FROM public.horario_materia_asignatura x JOIN public.horario_asignatura_importada ai ON ai.id=x.asignatura_importada_id
+        WHERE x.materia_id=m.id),'[]'::json) asignaturas
+      FROM public.carga_horario_generada c
+      JOIN public.horario_materia m ON m.id=c.materia_importada_id
+      JOIN public.horario_grupo_importado g ON g.id=m.grupo_importado_id
+      JOIN public.carrera cr ON cr.id=g.carrera_id
+      WHERE c.periodo_id=$1 AND m.tipo='CLASE' ORDER BY c.id`,[period.id],tx);
+    for(const item of generated){
+      const id='WORD-'+item.materia_importada_id;
+      const subjects=Array.isArray(item.asignaturas)?item.asignaturas:[];
+      const subjectOffers=subjects.map((subject,index)=>({id:id+'-'+subject.id,asignatura_id:subject.asignatura_id,
+        codigo:subject.codigo??'',nombre:subject.nombre,creditos:subject.creditos,teoria:subject.teoria,
+        practica:subject.practica,laboratorio:subject.laboratorio,horas:Number(item.horas_semanales),
+        ciclo:subject.ciclo??item.grupo_ciclo,seccion:item.seccion??'',turno:null,plan:item.malla_referencia??'',
+        carrera_id:item.carrera_id,carrera:item.carrera,carrera_nombre:item.carrera_nombre,grupo_id:item.grupo_academico_id,
+        importado:true,orden:index+1}));
+      const shared=Boolean(item.origen.codigos_compartidos||item.origen.electivo_compartido);
+      const offers=shared&&subjectOffers.length>1?[{
+        ...subjectOffers[0],codigo:subjectOffers.map(offer=>offer.codigo).join(' / '),nombre:item.origen.nombre,asignatura_id:null,
+        ...Object.fromEntries(['creditos','teoria','practica','laboratorio'].map(key=>
+          [key,subjectOffers.every(offer=>offer[key]===subjectOffers[0][key])?subjectOffers[0][key]:null])),
+      }]:subjectOffers;
+      const fusion=!shared&&item.modalidad==='FUSION'&&offers.length>1;
+      const fusionAnchor=fusion?offers[1]?.codigo??offers[0].codigo:null;
+      const assignment={...item,id,docente_periodo_id:item.docente_periodo_id,docente_id:item.docente_id,jp_ids:[],
+        modalidad:shared?'REGULAR':item.modalidad,horas_semanales:Number(item.horas_semanales),horas:Number(item.horas_semanales),
+        fusion_id:fusion?id:null,fusion_nombre:fusion?'FUSION '+fusionAnchor:null,
+        horas_fusion:fusion?Number(item.horas_semanales):null,fusion_habilitada:fusion,fusion_pdf:fusion,
+        observaciones:'Carga generada desde el horario Word finalizado',ofertas};
+      raw.push(assignment);
+      wordOffersByAssignment.set(id,offers);
+    }
+  }
+  for(const item of dirigidos){
+    const id=directedAssignmentId(item.id);
+    raw.push({id,docente_periodo_id:item.docente_periodo_id,docente_id:item.docente_id,modalidad:'DIRIGIDO',
+      horas_semanales:item.horas,horas_programadas:0,jp_ids:[],fusion_id:null});
+    wordOffersByAssignment.set(id,[{...item,id:id+'-curso',seccion:''}]);
+  }
   const ofertasPorAsignacion = Map.groupBy(ofertas, (offer) => offer.asignacion_id);
   const staffIds = new Set(docentes.map((teacher) => teacher.id));
   const asignaciones = raw.filter((assignment) => staffIds.has(assignment.docente_periodo_id)).map((assignment) => {
-    const offers = ofertasPorAsignacion.get(assignment.id) || [];
+    const offers = wordOffersByAssignment.get(assignment.id) || ofertasPorAsignacion.get(assignment.id) || [];
     return {
-      ...assignment, ofertas: offers,
-      horas: assignment.modalidad==='REGULAR' ? (offers[0]?.horas ?? null)
+      ...assignment, ofertas: offers, jp_ids: assignment.jp_ids ?? [],
+      horas: assignment.modalidad==='REGULAR' ? (offers[0]?.horas ?? assignment.horas_semanales ?? null)
         : assignment.modalidad==='FUSION' ? (assignment.horas_fusion ?? assignment.horas_semanales ?? 0)
           : (assignment.horas_semanales ?? offers[0]?.horas ?? 0),
     };
@@ -124,7 +203,8 @@ export const getLoad = async (periodId, tx, { includeExternal = false } = {}) =>
     ORDER BY p.codigo,a.codigo`,[period.id],tx);
   for (const a of incomplete) avisos.push({ tipo:'HORAS',id:a.id,asignatura_id:a.id,motivo:a.codigo+' · '+a.plan+': revisa el ciclo y las horas computables de la malla.' });
   const { encabezado: _snapshot, ...publicPeriod } = period;
-  return { periodo: publicPeriod, ofertas, grupos, docentes: personal, asignaciones, pendientes, avisos };
+  return { periodo: publicPeriod,flujo_horario:{activo:Boolean(period.horario_importado),estado:period.horario_estado??'BORRADOR',
+    carga_generada:Boolean(period.carga_generada_en)}, ofertas, grupos, docentes: personal, asignaciones, pendientes, avisos };
 };
 
 const getAssignment = async (id, period, tx, external) => {
@@ -159,6 +239,7 @@ const validateAssignment = async (period, body, id, tx, external) => {
   }
   const staff = await getTeachingStaff(period,tx,external);
   const teacher = staff.find((d) => d.id === docente);
+  if (teacher?.suspendido) invalid('El docente está suspendido en este semestre. Reactívalo antes de asignar una clase.');
   if (!teacher?.activo || teacher.situacion !== 'DOCENCIA' || teacher.tipo === 'JP') invalid('Selecciona un docente activo con docencia en este período.');
   if (external && (teacher.tipo!=='EXTERNO' || modalidad!=='REGULAR' || jpIds.length)) {
     invalid('Selecciona un docente externo del semestre y una clase regular.');
@@ -168,8 +249,8 @@ const validateAssignment = async (period, body, id, tx, external) => {
   }
   const offers = (await getOffers(period,tx)).filter((o) => offerIds.includes(o.id));
   if (offers.length !== offerIds.length) invalid('Selecciona ofertas válidas del mismo período.');
-  if (external && offers.some((o) => o.carrera_id!==teacher.carrera_referencia_id)) {
-    invalid('La asignatura y el grupo deben pertenecer a la carrera donde enseñará el docente este semestre.');
+  if (external && offers.some(o=>!externalTeacherCanTeach(teacher,o.carrera_id))) {
+    invalid('La asignatura y el grupo deben pertenecer a una carrera habilitada para el docente este semestre.');
   }
   if (offers.some((o) => o.asignacion_id && o.asignacion_id !== id)) conflict('Una de las ofertas ya tiene asignación.');
   const hoursAssigned=modalidad==='REGULAR' ? offers[0].horas
@@ -192,9 +273,8 @@ const validateAssignment = async (period, body, id, tx, external) => {
     if (!resolution) invalid('Adjunta el PDF de la resolución antes de autorizar o asignar la fusión.');
     if (new Set(offers.map((o) => o.asignatura_id)).size!==offers.length) invalid('Selecciona cursos distintos.');
     const hours = Number(authorized?.horas_compartidas ?? body.horas_fusion);
-    if (!Number.isInteger(hours) || hours <= 0 || hours > 30) {
-      invalid('Indica entre 1 y 30 horas compartidas según la resolución.');
-    }
+    if (!Number.isInteger(hours) || hours <= 0) invalid('La fusión requiere un total positivo de horas completas.');
+    if (!authorized && hours > 30) invalid('Indica entre 1 y 30 horas compartidas según la resolución.');
     fusion = { periodo_id: period, resolucion_id: documento, horas_compartidas: hours,
       nombre: 'Fusión ' + offers.map((offer) => offer.codigo).join(' / ').slice(0, 100), habilitada: true };
   }
@@ -202,7 +282,11 @@ const validateAssignment = async (period, body, id, tx, external) => {
   return { docente, teacher, modalidad, offers, offerIds, jpIds, fusion, authorized, hoursAssigned, observaciones: body.observaciones?.trim() || null };
 };
 
-export const saveAssignmentForPeriod = async (period, body, id, tx, { external = false } = {}) => {
+export const saveAssignmentForPeriod = async (period, body, id, tx, { external = false, fromImported = false } = {}) => {
+  if(!fromImported){
+    if(body?.modalidad!=='ACTIVIDAD_JP')await protectImportedSchedule(period.id,tx);
+    if(!period.horario_importado||period.horario_estado!=='FINALIZADO')conflict('Las actividades de JP se registran de forma manual después de finalizar el horario.');
+  }
   const old = id && await getAssignment(id,period.id,tx,external);
   const data = await validateAssignment(period.id,body,old?.id,tx,external);
   if (old) {
@@ -242,17 +326,23 @@ export const saveAssignment = (periodId, body, id, options) => atomic(async (tx)
 export const removeAssignment = (periodId, id, body, { external = false } = {}) => atomic(async (tx) => {
   const period = await periodOf(periodId,tx,true);
   const old = await getAssignment(id,period.id,tx,external);
+  if(old.modalidad!=='ACTIVIDAD_JP'||!period.horario_importado||period.horario_estado!=='FINALIZADO')await protectImportedSchedule(periodId,tx);
   await resolveSessions(old,body,tx);
   await rows('DELETE FROM public.asignacion_carga WHERE id=$1',[old.id],tx);
 
   await rows('UPDATE public.periodo_academico SET carga_completa=false WHERE id=$1',[period.id],tx);
 });
 
+export const validateCompletedContractedLoads = async (periodId, tx) => {
+  const { docentes } = await getLoad(periodId, tx);
+  const issue = docentes.map(d => contractedLoadIssue(d, d.horas_asignadas)).find(Boolean);
+  if (issue) conflict(issue);
+};
+
 export const completeLoad = (periodId) => atomic(async (tx) => {
-  await periodOf(periodId,tx,true);
-  const load = await getLoad(periodId,tx);
-  if (!load.ofertas.length) conflict('Registra al menos una oferta académica.');
-  if (load.pendientes.length) conflict(load.pendientes[0].motivo);
-  return one('UPDATE public.periodo_academico SET carga_completa=true WHERE id=$1 RETURNING *',[periodId],tx);
+  const period=await periodOf(periodId,tx,true);
+  if(!period.horario_importado||period.horario_estado!=='FINALIZADO'||!period.carga_generada_en)conflict('Primero finaliza el horario Word y genera la carga académica.');
+  await validateCompletedContractedLoads(period.id,tx);
+  return one('UPDATE public.periodo_academico SET carga_completa=true WHERE id=$1 RETURNING *',[period.id],tx);
 });
 

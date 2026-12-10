@@ -36,10 +36,11 @@ export const models = {
     identificacion: field(t, 'documento_identidad'), nombre_completo: t, nombres: t, apellidos: t, departamento_id: fk, activo: b,
   }),
   docente_periodo: model('docente_periodo', {
+    suspendido: b,
     periodo_id: fk, docente_id: fk, carrera_reporte_id: fk, tipo: t, categoria: t, codigo_personal: t, condicion: t,
     jornada: field(i, 'jornada_semanal'), situacion: t, cargo: t, responsabilidades: t, observaciones: t,
     documento_id: field(fk, 'resolucion_situacion_id'), horas_cumplimiento: num,
-    carrera_referencia_id: fk, minimo_lectivo_excepcional: num, regla_minimo_pendiente: b, referencia_sustento: t, horas_referencia: num,
+    carrera_referencia_id: fk, ambas_carreras: b, minimo_lectivo_excepcional: num, regla_minimo_pendiente: b, referencia_sustento: t, horas_referencia: num,
   }),
   actividad_jp: model('actividad_jp', {
     docente_periodo_id: fk, docente_id: fk, periodo_id: fk, rol: t, modalidad: t,

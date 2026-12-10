@@ -2,6 +2,9 @@ import { Op } from 'sequelize';
 import { models } from '../models/catalogs.js';
 import { atomic, conflict, idOf, invalid, localDepartmentId, notFound, one, periodOf, putRow, rows, turno } from './database.js';
 import { saveAssignmentForPeriod } from './load.service.js';
+import { integerCredits } from '../utils/credits.js';
+import { teacherDocumentKey } from '../utils/teacher-identity.js';
+import { assertUniqueTeacher, reusableTeacher } from './teacher-identity.service.js';
 
 const catalog = (table, fields, search = [], periodKey) => ({ table, fields, search, periodKey });
 const name = { nombre: 'text' };
@@ -12,10 +15,10 @@ export const catalogs = {
   departamentos: catalog('departamento_academico', { ...name, ...active }, ['nombre']),
   carreras: catalog('carrera', { codigo: ['EIIB','CPG'], ...name, ...active }, ['codigo','nombre']),
   planes: catalog('plan_estudio', { carrera_id: 'id', codigo: 'text', ...name, anio: 'year', documento_id: '?id', ...active }, ['codigo','nombre']),
-  asignaturas: catalog('asignatura', { plan_id: 'id', departamento_id: '?id', codigo: 'text', ...name, ciclo: '?cycle', creditos: '?decimal', teoria: '?hours', practica: '?hours', laboratorio: '?hours', requisito: '?text', ...active }, ['codigo','nombre']),
+  asignaturas: catalog('asignatura', { plan_id: 'id', departamento_id: '?id', codigo: 'text', ...name, ciclo: '?cycle', creditos: '?credits', teoria: '?hours', practica: '?hours', laboratorio: '?hours', requisito: '?text', ...active }, ['codigo','nombre']),
   docentes: catalog('docente', teacherFields, teacherSearch),
-  'docentes-externos': catalog('docente', { ...teacherFields, nombres:'text', apellidos:'text', departamento_id:'id' }, teacherSearch),
-  'docentes-periodo': catalog('docente_periodo', { periodo_id: 'id', docente_id: 'id', carrera_reporte_id: '?id', tipo: ['NOMBRADO','CONTRATADO','JP'], categoria: '?text', codigo_personal: '?text', condicion: '?text', jornada: 'workweek', situacion: ['DOCENCIA','SABATICO','SIN_DOCENCIA'], cargo: '?text', responsabilidades: '?text', observaciones: '?text', documento_id: '?id', horas_cumplimiento: '?decimal', carrera_referencia_id: '?id', minimo_lectivo_excepcional: '?decimal', regla_minimo_pendiente: '?bool', referencia_sustento: '?text', horas_referencia: '?decimal' }, [], 'periodo_id'),
+  'docentes-externos': catalog('docente', { ...teacherFields, departamento_id:'id' }, teacherSearch),
+  'docentes-periodo': catalog('docente_periodo', { periodo_id: 'id', docente_id: 'id', carrera_reporte_id: '?id', tipo: ['NOMBRADO','CONTRATADO','JP'], categoria: '?text', codigo_personal: '?text', condicion: '?text', jornada: '?workweek', situacion: ['DOCENCIA','SABATICO','SIN_DOCENCIA'], cargo: '?text', responsabilidades: '?text', observaciones: '?text', documento_id: '?id', horas_cumplimiento: '?decimal', carrera_referencia_id: '?id', ambas_carreras: '?bool', minimo_lectivo_excepcional: '?decimal', regla_minimo_pendiente: '?bool', referencia_sustento: '?text', horas_referencia: '?decimal' }, [], 'periodo_id'),
   'actividades-jp': catalog('actividad_jp', { docente_periodo_id: 'id', descripcion: 'text', horas: 'positive', observaciones:'?text' }, ['descripcion']),
   ambientes: catalog('ambiente', { codigo: 'text', ...name, ubicacion: 'text', tipo: ['AULA','SALA','LABORATORIO'], carrera_id: '?id', ...active }, ['codigo','nombre','ubicacion']),
   grupos: catalog('grupo_academico', { periodo_id: 'id', plan_id: 'id', ciclo: 'cycle', seccion: ['','A','B','UNICA','UNICO'] }, [], 'periodo_id'),
@@ -31,6 +34,7 @@ export const valueOf = (field, value, type) => {
   if (type.startsWith('?')) return value == null || value === '' ? null : valueOf(field, value, type.slice(1));
   if (type === 'id') return idOf(value);
   if (type === 'bool') return typeof value === 'boolean' ? value : bad();
+  if (type === 'credits') return integerCredits(value);
   if (type === 'text') return typeof value === 'string' && value.trim() && value.length <= 2000 ? value.trim() : bad();
   if (type === 'date') {
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return bad();
@@ -80,7 +84,7 @@ export const list = async (resource, query) => {
   }
   if (table === 'docente' && query.periodo_id && (query.carrera || query.tipo)) {
     const people = await rows(`SELECT d.docente_id FROM public.docente_periodo d LEFT JOIN public.carrera c ON c.id=COALESCE(d.carrera_referencia_id,d.carrera_reporte_id)
-      WHERE d.periodo_id=$1 AND ($2::text IS NULL OR c.codigo=$2) AND ($3::text IS NULL OR d.tipo=$3)`,
+      WHERE d.periodo_id=$1 AND ($2::text IS NULL OR c.codigo=$2 OR d.ambas_carreras) AND ($3::text IS NULL OR d.tipo=$3)`,
       [idOf(query.periodo_id),query.carrera ? valueOf('carrera',query.carrera,['EIIB','CPG']) : null,
         query.tipo ? valueOf('tipo',query.tipo,['NOMBRADO','CONTRATADO','JP']) : null]);
     where.id = { [Op.in]: people.map(({ docente_id }) => docente_id) };
@@ -103,7 +107,7 @@ export const list = async (resource, query) => {
   const records = await models[table].findAndCountAll({ where, attributes: publicAttributes(table), order: [['id','ASC']], limit, offset: (page-1)*limit, raw: true });
   let items=records.rows.map((row) => present(table, row));
   if (resource==='docentes-externos' && query.periodo_id && items.length) {
-    const profiles=await rows(`SELECT id,docente_id,carrera_referencia_id FROM public.docente_periodo
+    const profiles=await rows(`SELECT id,docente_id,carrera_referencia_id,ambas_carreras,suspendido FROM public.docente_periodo
       WHERE periodo_id=$1 AND tipo='EXTERNO' AND docente_id=ANY($2::bigint[])`,[idOf(query.periodo_id),items.map(({id}) => id)]);
     const linked=await rows(`SELECT a.docente_periodo_id,a.id asignacion_id,o.id oferta_id,o.asignatura_id,o.grupo_id,m.codigo,m.nombre,g.ciclo,g.seccion
       FROM public.asignacion_carga a JOIN public.asignacion_oferta x ON x.asignacion_id=a.id
@@ -114,7 +118,8 @@ export const list = async (resource, query) => {
     const byProfile=Map.groupBy(linked,(row) => row.docente_periodo_id);
     items=items.map((person) => {
       const profile=byPerson.get(person.id);
-      return {...person,carrera_id:profile?.carrera_referencia_id ?? null,clases:byProfile.get(profile?.id) ?? []};
+      return {...person,ficha_id:profile?.id ?? null,suspendido:profile?.suspendido ?? false,
+        carrera_id:profile?.carrera_referencia_id ?? null,ambas_carreras:profile?.ambas_carreras ?? false,clases:byProfile.get(profile?.id) ?? []};
     });
   }
   return { items, total: records.count, page, limit };
@@ -176,6 +181,8 @@ const validate = async (table, data, old, tx) => {
   }
   if (table === 'docente_periodo') {
     if (data.situacion === 'DOCENCIA') data.situacion = 'ACTIVO';
+    if (data.jornada==null && data.tipo!=='CONTRATADO') invalid('Registra la jornada semanal.');
+    if (data.jornada==null && data.minimo_lectivo_excepcional!=null) invalid('Registra la jornada para indicar un mínimo reducido.');
     if (data.tipo !== 'JP' && data.horas_cumplimiento !== null) invalid('Las horas de cumplimiento se registran solo para JP.');
     if (data.situacion === 'SABATICO' && !data.documento_id && !data.referencia_sustento && !data.observaciones) invalid('Selecciona un documento o registra la referencia de sustento para el sabático.');
     if (data.minimo_lectivo_excepcional != null && Number(data.minimo_lectivo_excepcional)!==Number(old?.minimo_lectivo_excepcional ?? -1) && (!data.documento_id || data.tipo==='JP' || data.situacion!=='ACTIVO' || data.regla_minimo_pendiente || data.minimo_lectivo_excepcional > data.jornada / 2)) {
@@ -197,7 +204,9 @@ const validate = async (table, data, old, tx) => {
   if (table === 'actividad_jp') {
     const jp = await one('SELECT * FROM public.docente_periodo WHERE id=$1',[data.docente_periodo_id],tx);
     if (!jp || jp.tipo !== 'JP' || jp.situacion !== 'ACTIVO' || Number(data.horas) <= 0) invalid('Selecciona un JP con docencia y registra horas positivas.');
-    await periodOf(jp.periodo_id,tx,true);
+    const period=await periodOf(jp.periodo_id,tx,true);
+    if(!period.horario_importado||period.horario_estado!=='FINALIZADO'||!period.carga_generada_en)
+      conflict('Las actividades de JP se registran después de generar la carga del horario finalizado.');
     if (old && old.periodo_id !== jp.periodo_id) conflict('La actividad pertenece a otro período.');
     Object.assign(data, { periodo_id: jp.periodo_id, docente_id: jp.docente_id, rol: 'JP', modalidad: 'ACTIVIDAD_JP' });
     if (old && (String(old.docente_periodo_id) !== data.docente_periodo_id || Number(old.horas) !== data.horas)) {
@@ -230,6 +239,10 @@ const saveCatalog = async (resource, body, id, tx, displayName) => {
       if (!Object.hasOwn(body,key)) data[key]=old[key];
     }
   }
+  if (table==='docente_periodo') {
+    data.ambas_carreras ??= Object.hasOwn(body,'carrera_referencia_id') ? false : old?.ambas_carreras ?? false;
+    if (data.ambas_carreras && data.carrera_referencia_id) invalid('Selecciona una carrera o ambas.');
+  }
   if (table === 'docente') {
     const home=await localDepartmentId(tx);
     const external=resource==='docentes-externos';
@@ -240,6 +253,7 @@ const saveCatalog = async (resource, body, id, tx, displayName) => {
         invalid('Selecciona un departamento académico de origen.');
       }
       if (old && !Object.hasOwn(body,'activo')) data.activo=old.activo;
+      if (old && !Object.hasOwn(body,'identificacion')) data.identificacion=old.identificacion;
     } else if (!old) {
       data.departamento_id=home;
     }
@@ -247,9 +261,8 @@ const saveCatalog = async (resource, body, id, tx, displayName) => {
     if (!data.nombre_completo) invalid('Ingresa los nombres del docente.');
     if ([...data.nombre_completo].length > 200) invalid('Los nombres y apellidos juntos admiten hasta 200 caracteres.');
     if (data.identificacion && [...data.identificacion].length > 20) invalid('El DNI admite hasta 20 caracteres.');
-    if (data.identificacion) await denyWhen(exists(`SELECT 1 FROM public.docente
-      WHERE btrim(documento_identidad)=$1 AND id IS DISTINCT FROM $2::bigint`,[data.identificacion,old?.id ?? null],tx),
-      'Ya existe una persona registrada con ese DNI.');
+    data.identificacion=teacherDocumentKey(data) || null;
+    await assertUniqueTeacher(data,old?.id,tx);
   }
   if (table==='docente_periodo' && data.codigo_personal && [...data.codigo_personal].length>80) {
     invalid('El código de personal admite hasta 80 caracteres.');
@@ -282,36 +295,55 @@ const saveCatalog = async (resource, body, id, tx, displayName) => {
 
 const saveExternalTeacher = async (body, id, tx) => {
   const period=await periodOf(body?.periodo_id,tx,true);
-  const career=idOf(body?.carrera_id);
-  if (!await one("SELECT id FROM public.carrera WHERE id=$1 AND codigo IN ('EIIB','CPG')",[career],tx)) {
+  const department=idOf(body?.departamento_id);
+  const requestedCareer=valueOf('carrera',body?.carrera_id,'?id');
+  if (body.ambas_carreras!=null && typeof body.ambas_carreras!=='boolean') invalid('Indica si enseñará en ambas carreras.');
+  if (body.ambas_carreras && requestedCareer) invalid('Selecciona una carrera o ambas.');
+  if (requestedCareer && !await one("SELECT id FROM public.carrera WHERE id=$1 AND codigo IN ('EIIB','CPG')",[requestedCareer],tx)) {
     invalid('Selecciona Educación Inicial o Ciencia Política.');
   }
-  const person=await saveCatalog('docentes-externos',body,id,tx);
-  const profile=await one('SELECT id,tipo,carrera_referencia_id FROM public.docente_periodo WHERE docente_id=$1 AND periodo_id=$2',
+  const reusable=!id && body.reutilizar_existente===true ? await reusableTeacher(body,department,tx) : null;
+  const person=reusable ?? await saveCatalog('docentes-externos',body,id,tx);
+  const profile=await one('SELECT id,tipo,carrera_referencia_id,ambas_carreras,suspendido FROM public.docente_periodo WHERE docente_id=$1 AND periodo_id=$2',
     [person.id,period.id],tx);
   if (profile && profile.tipo!=='EXTERNO') conflict('El docente ya tiene una ficha de carga en este semestre.');
+  const both=body.ambas_carreras ?? (requestedCareer ? false : profile?.ambas_carreras ?? false);
+  const career=both ? null : requestedCareer ?? profile?.carrera_referencia_id ?? null;
+  const changesCareer=profile && (profile.carrera_referencia_id!==career||profile.ambas_carreras!==both);
+  if (reusable && changesCareer && (profile.carrera_referencia_id||profile.ambas_carreras))
+    conflict('Abre la ficha del docente para cambiar su carrera en este semestre.');
   const offer=body.oferta_id ? idOf(body.oferta_id) : null;
+  if (offer && !career && !both) invalid('Indica la carrera antes de vincular una asignatura.');
   const assignmentId=body.asignacion_id ? idOf(body.asignacion_id) : null;
-  const changesCareer=profile && profile.carrera_referencia_id!==career;
-  const classes=profile && (offer || assignmentId || changesCareer) ? await rows(`SELECT a.id,x.oferta_id,a.observaciones
+  const classes=profile && (offer || assignmentId || (changesCareer&&!both)) ? await rows(`SELECT a.id,x.oferta_id,a.observaciones,p.carrera_id
     FROM public.asignacion_carga a LEFT JOIN public.asignacion_oferta x ON x.asignacion_id=a.id
-    WHERE a.docente_periodo_id=$1`,[profile.id],tx) : [];
+    LEFT JOIN public.oferta_curso o ON o.id=x.oferta_id LEFT JOIN public.grupo_academico g ON g.id=o.grupo_id
+    LEFT JOIN public.plan_estudio p ON p.id=g.plan_id WHERE a.docente_periodo_id=$1`,[profile.id],tx) : [];
   const currentClass=classes.find((item) => item.id===assignmentId);
+  if (profile?.suspendido && (changesCareer || (offer && currentClass?.oferta_id!==offer))) {
+    invalid('El docente está suspendido en este semestre. Reactívalo antes de vincular otra clase o carrera.');
+  }
   if (assignmentId && (!currentClass || !offer)) conflict('El vínculo cambió. Vuelve a abrir la ficha del docente.');
-  if (offer && !assignmentId && classes.length) conflict('El docente ya tiene una clase vinculada. Vuelve a abrir su ficha.');
-  if (changesCareer && classes.some((item) => item.id!==assignmentId)) {
-    conflict('Retira primero las demás clases vinculadas en Horarios para cambiar la carrera de este semestre.');
+  if (offer && !assignmentId && classes.length && !both) conflict('El docente ya tiene una clase vinculada. Vuelve a abrir su ficha.');
+  if (changesCareer && !both && (classes.some(item=>item.id!==assignmentId&&(!career||item.carrera_id!==career)) ||
+      await exists(`SELECT 1 FROM public.horario_materia m
+       LEFT JOIN public.horario_grupo_importado gi ON gi.id=m.grupo_importado_id
+       LEFT JOIN public.grupo_academico g ON g.id=m.grupo_id
+       LEFT JOIN public.plan_estudio p ON p.id=g.plan_id
+       WHERE m.periodo_id=$1 AND m.docente_id=$2
+        AND ($3::bigint IS NULL OR COALESCE(gi.carrera_id,p.carrera_id) IS DISTINCT FROM $3)`,[period.id,person.id,career],tx))) {
+    conflict('Retira primero las clases de la otra carrera antes de cambiar la habilitación del docente.');
   }
   const savedProfile=!profile || changesCareer ? await putRow('docente_periodo',{
-    docente_id:person.id,periodo_id:period.id,tipo:'EXTERNO',carrera_referencia_id:career,jornada_semanal:null,
+    docente_id:person.id,periodo_id:period.id,tipo:'EXTERNO',carrera_referencia_id:career,ambas_carreras:both,jornada_semanal:null,
   },tx,profile?.id) : profile;
   if (offer && currentClass?.oferta_id!==offer) {
     await saveAssignmentForPeriod(period,{docente_periodo_id:savedProfile.id,modalidad:'REGULAR',oferta_ids:[offer],observaciones:currentClass?.observaciones},
       assignmentId,tx,{external:true});
-  } else if (changesCareer && currentClass) {
+  } else if (changesCareer && !both && currentClass && currentClass.carrera_id!==career) {
     invalid('Selecciona una asignatura de la nueva carrera.');
   }
-  return { ...person,carrera_id:career };
+  return { ...person,carrera_id:career,ambas_carreras:both };
 };
 
 export const save = (resource, body, id) => atomic((tx) => resource==='docentes-externos'
@@ -326,11 +358,14 @@ export const remove = (resource, id) => atomic(async (tx) => {
   if (row.periodo_id) await periodOf(row.periodo_id,tx,true);
   if (table === 'actividad_jp') {
     const jp = await one('SELECT periodo_id FROM public.docente_periodo WHERE id=$1',[row.docente_periodo_id],tx);
-    await periodOf(jp.periodo_id,tx,true);
+    const period=await periodOf(jp.periodo_id,tx,true);
+    if(!period.horario_importado||period.horario_estado!=='FINALIZADO'||!period.carga_generada_en)
+      conflict('Las actividades de JP se retiran después de generar la carga del horario finalizado.');
   }
   if (table==='asignatura') {
     invalid('Consulta y confirma el impacto antes de eliminar la asignatura.');
   }
+  if (table==='docente') invalid('Consulta y confirma el impacto antes de eliminar el docente.');
   if (fields.activo) {
     await validate(table, { ...row.get({ plain: true }), activo: false }, row, tx);
     await row.update({ activo: false }, { transaction: tx });
@@ -400,17 +435,24 @@ export const saveStaff = (periodId, body, personId) => atomic(async (tx) => {
   const sameName = original?.nombre_completo===legacyName;
   const names = splitName ? valueOf('nombres',body.nombres,'text') : sameName ? original.nombres : legacyName;
   const surnames = splitName ? body.apellidos : sameName ? original.apellidos : null;
-  const person = await saveCatalog('docentes',{
+  const identity={nombres:names,apellidos:surnames,nombre_completo:legacyName,identificacion:body.identificacion};
+  const reusable=!personId && body.tipo==='CONTRATADO' && body.reutilizar_existente===true
+    ? await reusableTeacher(identity,null,tx) : null;
+  const person = reusable ?? await saveCatalog('docentes',{
     nombres:names, apellidos:surnames,
     identificacion:Object.hasOwn(body,'identificacion') ? body.identificacion : original?.documento_identidad,
     activo:body.activo ?? original?.activo ?? true,
   },personId,tx,legacyName);
   const previous = await models.docente_periodo.findOne({ where:{periodo_id:period.id,docente_id:person.id},transaction:tx,raw:true });
+  if (reusable && previous) {
+    if (previous.tipo!==body.tipo) conflict('Abre la ficha del docente para cambiar su tipo en este semestre.');
+    return { persona:person, ficha:present('docente_periodo',previous) };
+  }
   const internal = Object.fromEntries(['cargo','responsabilidades','documento_id','referencia_sustento','horas_referencia','minimo_lectivo_excepcional']
     .filter((key) => previous && !Object.hasOwn(body,key)).map((key) => [key,previous[key]]));
   const profile = await saveCatalog('docentes-periodo',{
-    ...internal,...body, periodo_id:period.id, docente_id:person.id,
-    carrera_reporte_id:body.tipo==='NOMBRADO' ? null : idOf(body.carrera_reporte_id),
+    situacion:'DOCENCIA',regla_minimo_pendiente:false,...internal,...body, periodo_id:period.id, docente_id:person.id,
+    carrera_reporte_id:body.tipo==='NOMBRADO' ? null : body.tipo==='JP' ? idOf(body.carrera_reporte_id) : body.carrera_reporte_id,
     horas_cumplimiento:body.tipo==='JP' ? (body.horas_cumplimiento==='' || body.horas_cumplimiento==null ? body.jornada : body.horas_cumplimiento) : null,
   },previous?.id,tx);
   return { persona:person, ficha:profile };
@@ -445,7 +487,7 @@ export const offerCourses = (periodId, body) => atomic(async (tx) => {
   return { agregadas:saved.length, existentes:ids.length-saved.length };
 });
 
-const courseOfferState = async (period, course, enabled, tx) => {
+export const courseOfferState = async (period, course, enabled, tx) => {
   const existing = await rows('SELECT id FROM public.oferta_curso WHERE periodo_id=$1 AND asignatura_id=$2',[period,course.id],tx);
   if (!enabled) {
     if (!existing.length) return;
@@ -469,7 +511,7 @@ const courseOfferState = async (period, course, enabled, tx) => {
   await clearCompletion(period,tx);
 };
 
-export const saveCourse = (body, id) => atomic(async (tx) => {
+export const saveCourseInTransaction = async (body, id, tx) => {
   const period=body?.periodo_id ? await periodOf(body.periodo_id,tx,true) : null;
   const old=id ? await models.asignatura.findByPk(idOf(id),{ raw:true,transaction:tx }) : null;
   if (id && !old) notFound();
@@ -488,9 +530,19 @@ export const saveCourse = (body, id) => atomic(async (tx) => {
   const course=await saveCatalog('asignaturas',{
     ...body,codigo:code,plan_id:plan.id,departamento_id:old?.departamento_id,requisito:old?.requisito,activo:old?.activo ?? true,
   },id,tx);
-  if (period && typeof body.ofertada==='boolean') await courseOfferState(period.id,course,body.ofertada,tx);
+  if (period && body.ofertada===true) {
+    const protectedOffer=await exists('SELECT 1 FROM public.horario_importacion WHERE periodo_id=$1 AND confirmado LIMIT 1',[period.id],tx);
+    if (protectedOffer) {
+      if (body.ofertar_si_disponible===true) return {...course,ofertada:false};
+      conflict('El horario Word está confirmado. La asignatura se puede registrar en el catálogo sin agregarla a la oferta de este semestre.');
+    }
+    await courseOfferState(period.id,course,true,tx);
+    return {...course,ofertada:true};
+  }
+  if (period && body.ofertada===false) await courseOfferState(period.id,course,false,tx);
   return course;
-});
+};
+export const saveCourse = (body, id) => atomic(tx=>saveCourseInTransaction(body,id,tx));
 
 export const changeCourseOffers = (periodId, body) => atomic(async (tx) => {
   const period=await periodOf(periodId,tx,true);

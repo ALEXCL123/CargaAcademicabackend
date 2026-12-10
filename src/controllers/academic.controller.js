@@ -1,3 +1,4 @@
+import * as directed from '../services/directed-courses.service.js';
 import * as catalog from '../services/catalog.service.js';
 import { deleteCourse, inspectCourseDeletion } from '../services/course-deletion.service.js';
 import * as load from '../services/load.service.js';
@@ -5,6 +6,10 @@ import * as schedule from '../services/schedule.service.js';
 import * as documents from '../services/documents.service.js';
 import * as fusion from '../services/fusion.service.js';
 import * as reports from '../services/reports.service.js';
+import * as externalStaff from '../services/external-staff.service.js';
+import { deleteTeacher, inspectTeacherDeletion } from '../services/teacher-deletion.service.js';
+import { checkTeacherIdentity } from '../services/teacher-identity.service.js';
+import * as imported from '../services/imported-schedule.service.js';
 
 const send = (res, content, mime, filename) => res.type(mime).attachment(filename).send(content);
 export const config = async (req,res) => res.json(await catalog.getConfig());
@@ -23,6 +28,30 @@ export const staff = async (req,res) => res.status(req.params.id ? 200 : 201).js
 export const saveCourse = async (req,res) => res.status(req.params.id ? 200 : 201).json(await catalog.saveCourse(req.body,req.params.id));
 export const courseDeletionImpact = async (req,res) => res.json(await inspectCourseDeletion(req.params.id));
 export const removeCourse = async (req,res) => { await deleteCourse(req.params.id,req.body?.revision); res.sendStatus(204); };
+export const suspendExternalStaff = async(req,res)=>res.json(await externalStaff.suspendExternalStaff(req.params.id,req.body));
+export const externalStaffDeletionImpact = async(req,res)=>res.json(await externalStaff.inspectExternalStaffDeletion(req.params.id));
+export const removeExternalStaff = async(req,res)=>{await externalStaff.deleteExternalStaff(req.params.id,req.body?.revision);res.sendStatus(204);};
+export const checkTeacher = async(req,res)=>res.json(await checkTeacherIdentity(req.body));
+export const staffDeletionImpact = async(req,res)=>res.json(await inspectTeacherDeletion(req.params.id));
+export const removeStaff = async(req,res)=>{await deleteTeacher(req.params.id,req.body?.revision);res.sendStatus(204);};
+export const importWord = async(req,res)=>res.json(await imported.previewWord(req.params.period,req.body,decodeURIComponent(req.get('X-Filename')||'horario.docx'),req.query.carrera_id));
+export const imports = async(req,res)=>res.json(await imported.listImports(req.params.period));
+export const readImport = async(req,res)=>res.json(await imported.readImport(req.params.period,req.params.id));
+export const removeImport = async(req,res)=>{await imported.deleteImport(req.params.period,req.params.id,req.body);res.sendStatus(204);};
+export const correctImport = async(req,res)=>res.json(await imported.saveResolutions(req.params.period,req.params.id,req.body));
+export const confirmImport = async(req,res)=>res.json(await imported.confirmImport(req.params.period,req.params.id));
+export const importedCandidates = async(req,res)=>res.json(await imported.teacherCandidates(req.params.period,req.params.id));
+export const importedAssignmentConflicts = async(req,res)=>res.json(await imported.getAssignmentConflicts(req.params.period,req.params.id));
+export const validateImported = async(req,res)=>res.json(await imported.validateImportedTeacher(req.params.period,req.params.id,req.body));
+export const assignImported = async(req,res)=>res.json(await imported.assignImportedTeacher(req.params.period,req.params.id,req.body));
+export const assignImportedRoom = async(req,res)=>res.json(await imported.assignImportedRoom(req.params.period,req.params.id,req.body));
+export const authorizeImportedRoom = async(req,res)=>res.json(await imported.saveRoomConflictAuthorization(req.params.period,req.params.id,req.body));
+export const reviewImported = async(req,res)=>res.json(await imported.reviewImportedSchedule(req.params.period));
+export const finalizeImported = async(req,res)=>res.json(await imported.finalizeImportedSchedule(req.params.period));
+export const generateImported = async(req,res)=>res.json(await imported.generateImportedLoad(req.params.period));
+export const specialtyData = async(_req,res)=>res.json(await imported.specialtyData());
+export const saveSpecialty = async(req,res)=>res.status(201).json(await imported.saveSpecialty(req.body));
+export const linkSpecialties = async(req,res)=>res.json(await imported.linkSpecialties(req.params.entity,req.params.id,req.body));
 export const changeCourseOffers = async (req,res) => res.json(await catalog.changeCourseOffers(req.params.period,req.body));
 export const offerCourses = async (req,res) => res.json(await catalog.offerCourses(req.params.period,req.body));
 export const fusions = async (req,res) => res.json(await fusion.listFusions(req.params.period));
@@ -48,3 +77,11 @@ export const exportLoad = async (req,res) => send(res,await reports.exportLoad(r
 export const previewSchedule = async (req,res) => res.json(await reports.scheduleReport(req.params.period,req.params.career));
 export const exportSchedule = async (req,res) => send(res,await reports.exportSchedule(req.params.period,req.params.career,req.body?.documentos,req.body?.posicion),'application/pdf','horarios.pdf');
 
+
+export const directedCourses = async(req,res)=>res.json(await directed.readDirectedCourses(req.params.period,req.params.career));
+export const saveDirectedCourse = async(req,res)=>res.status(req.params.id?200:201)
+  .json(await directed.saveDirectedCourse(req.params.period,req.params.career,req.body,req.params.id));
+export const removeDirectedCourse = async(req,res)=>{
+  await directed.removeDirectedCourse(req.params.period,req.params.career,req.params.id);
+  res.status(204).end();
+};

@@ -1,11 +1,13 @@
 import ExcelJS from 'exceljs';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import db from '../config/db.js';
-import { idOf, invalid, notFound, one, periodOf, rows } from './database.js';
-import { loadHeadings as headings, teacherReport } from './load-report-rows.js';
+import { conflict, idOf, invalid, notFound, one, periodOf, rows } from './database.js';
+import { loadHeadings as headings, reportTeachers } from './load-report-rows.js';
 import { getLoad } from './load.service.js';
+import { listFusions } from './fusion.service.js';
 import { getSchedule } from './schedule.service.js';
 import { validatePdf } from './documents.service.js';
+import { integerCredits } from '../utils/credits.js';
 
 const institution = (period, tx) => period.encabezado?.institucion
   ?? one('SELECT * FROM public.configuracion WHERE id=1',[],tx);
@@ -18,9 +20,9 @@ const sheets = [
 ];
 // El cuadro original usa márgenes, anchos de combinación y alturas distintos por hoja.
 const loadLayouts = {
-  'Docentes ordinarios': { offset:0, first:1, last:15, merged:4, fonts:[20,20,20,20], heights:[32.25,29.25,25.5,38.25] },
-  'Educación Inicial': { offset:2, first:2, last:16, merged:4, fonts:[14,14,14,14], heights:[26.25,21.75,24,27.75] },
-  'Ciencia Política': { offset:1, first:1, last:16, merged:2, fonts:[16,16,14,14], heights:[27,21.75,24.75,24.75] },
+  'Docentes ordinarios': { offset:0, first:1, last:14, merged:4, fonts:[20,20,20,20], heights:[32.25,29.25,25.5,38.25] },
+  'Educación Inicial': { offset:2, first:2, last:15, merged:4, fonts:[14,14,14,14], heights:[26.25,21.75,24,27.75] },
+  'Ciencia Política': { offset:1, first:1, last:15, merged:2, fonts:[16,16,14,14], heights:[27,21.75,24.75,24.75] },
 };
 const loadTitleLines = ({nombre}, {institucion,periodo}) => {
   const university=institucion.universidad.trim().toLocaleUpperCase('es');
@@ -54,17 +56,26 @@ const writeLoadTitles = (tab,sheet,report,layout) => {
 };
 export const loadReport = (periodId) => readSnapshot(async (tx) => {
   const period = await periodOf(periodId,tx);
+  if(period.horario_importado&&(!period.carga_generada_en||period.horario_estado!=='FINALIZADO'))
+    conflict('El cuadro de carga se habilita después de finalizar el horario y generar la carga.');
   const load = await getLoad(period.id,tx);
   const info = await institution(period,tx);
   const included = load.docentes.filter((d) => d.situacion==='SABATICO' || d.asignaciones.length || d.actividades.length || d.cursos_jp?.length);
-  const missing = included.filter((d) => d.tipo !== 'NOMBRADO' && !d.carrera_reporte);
+  const teachers = reportTeachers(included, (await listFusions(period.id,tx)).filter(fusion => fusion.autorizada));
+  const missing = teachers.filter((d) => d.filas.length && d.tipo !== 'NOMBRADO' && !d.carrera_reporte);
   return { encabezados:headings, institucion: info, periodo: load.periodo, sin_carrera: missing.map((d) => d.nombre_completo),
-    hojas: sheets.map(([nombre,filter]) => ({ nombre, docentes: included.filter(filter).map(teacherReport) })) };
+    hojas: sheets.map(([nombre,filter]) => ({ nombre, docentes: teachers.filter((teacher) => teacher.filas.length && filter(teacher)) })) };
 });
 
 export const exportLoad = async (periodId) => {
   const report = await loadReport(periodId);
   if (report.sin_carrera.length) invalid('Selecciona la carrera de reporte para todos los contratados y JP antes de exportar.');
+  const pending=report.hojas.flatMap(sheet=>sheet.docentes.flatMap(teacher=>teacher.filas)).filter(row=>{
+    if(row.creditos==null||row.creditos==='')return false;
+    try { integerCredits(row.creditos); return false; } catch { return true; }
+  });
+  if (pending.length) invalid('Corrige los créditos decimales en Asignaturas y mallas antes de exportar: '
+    +[...new Set(pending.map(row=>row.codigo+' ('+row.creditos+')'))].join(', '));
   const book = new ExcelJS.Workbook();
   book.creator = 'Sistema de Carga Académica';
   book.calcProperties.fullCalcOnLoad = true;
@@ -76,7 +87,7 @@ export const exportLoad = async (periodId) => {
       pageSetup: { orientation:'landscape', fitToPage:true, fitToWidth:1, fitToHeight:0, printTitlesRow:'1:5' },
     });
     const margin=Array(offset).fill(3);
-    tab.columns = [...margin,6,15,8,29,15,15,38,7,5,5,5,12,9,28,40].map((width) => ({ width }));
+    tab.columns = [...margin,6,15,8,29,15,15,38,7,5,5,5,12,9,28].map((width) => ({ width }));
     writeLoadTitles(tab,sheet,report,layout);
     const addRow=(values) => tab.addRow([...margin.map(() => null),...values]);
     const headingsRow = addRow(headings);
@@ -92,12 +103,12 @@ export const exportLoad = async (periodId) => {
       const sources = d.filas.flatMap((r,j) => r.contabiliza ? [hoursColumn+(start+j)] : []);
       const total = sources.length && sources.length<=255 ? { formula:'SUM('+sources.join(',')+')',result:d.total } : d.total;
       d.filas.forEach((entry,j) => {
-        const { codigo,grupo,nombre,creditos,teoria,practica,laboratorio,horas,escuela,observaciones } = entry;
+        const { codigo,grupo,nombre,creditos,teoria,practica,laboratorio,horas,escuela } = entry;
         const sabbatical = d.situacion==='SABATICO';
         const row = addRow([j===0 ? i+1 : null,j===0 ? d.categoria : null,j===0 ? d.codigo_personal : null,j===0 ? d.nombre_completo : null,
           sabbatical ? nombre : codigo,grupo,sabbatical ? null : nombre,creditos,teoria,practica,laboratorio,horas,j===0 ? total : null,
-          escuela,[j===0 && d.observaciones,observaciones].filter(Boolean).join(' · ')]);
-        if (creditos!==null && creditos!==undefined) row.getCell(offset+8).numFmt = Number.isInteger(creditos) ? '0' : '0.0#';
+          escuela]);
+        if (creditos!==null && creditos!==undefined) row.getCell(offset+8).numFmt = '0';
         row.eachCell({includeEmpty:true},(cell,col) => {
           if (col<=offset) return;
           cell.alignment = { wrapText:true, vertical:'middle', ...(col===offset+6 ? {horizontal:'center'} : {}) };
@@ -120,6 +131,7 @@ export const exportLoad = async (periodId) => {
 export const scheduleReport = (periodId, careerCode) => readSnapshot(async (tx) => {
   if (!['EIIB','CPG'].includes(careerCode)) invalid('Selecciona una carrera.');
   const period = await periodOf(periodId,tx);
+  if(period.horario_importado&&period.horario_estado!=='FINALIZADO')conflict('El horario todavía está en revisión.');
   const [schedule, info, currentCareer] = await Promise.all([
     getSchedule(period.id,tx), institution(period,tx),
     one('SELECT id,nombre FROM public.carrera WHERE codigo=$1',[careerCode],tx),
@@ -131,7 +143,7 @@ export const scheduleReport = (periodId, careerCode) => readSnapshot(async (tx) 
     sesiones: schedule.sesiones.filter((s) => s.grupos.includes(group.id)).map((s) => ({
       ...s,
       titulo: s.tipo === 'TUTORIA' ? 'Tutoría' : s.tipo === 'ACTIVIDAD_JP' ? s.actividad :
-        assignments.get(s.asignacion_id)?.ofertas.map((o) => `${o.codigo} ${o.nombre}`).join(' / '),
+        assignments.get(s.asignacion_id)?.ofertas.map((o) => `${o.codigo} ${o.nombre}`).join(' / ') || [s.codigo_importado,s.nombre_importado].filter(Boolean).join(' '),
       participantes: s.docentes.map((id) => schedule.docentes.find((d) => d.docente_id === id)).filter(Boolean).map((d) => d.nombre_completo),
     })),
   }));
@@ -195,14 +207,14 @@ const addSchedulePages = async (pdf,report) => {
       cell(left,row,timeWidth,height,fill);
       print(hour(h)+'–'+hour(h+1),regular,8,left+4,row-16);
       for (let i=0;i<5;i+=1) cell(left+timeWidth+i*column,row,column,height,fill);
-      if (h===13) print('Almuerzo',regular,9,left+timeWidth+5,row-16);
+      if (h===13&&!entry.sesiones.some(s=>s.inicio<14&&s.fin>13)) print('Almuerzo',regular,9,left+timeWidth+5,row-16);
     }
     for (const s of entry.sesiones) {
       const x=left+timeWidth+(s.dia-1)*column;
       const row=top-(s.inicio-7)*height;
       const h=(s.fin-s.inicio)*height;
       const tutor=s.tipo==='TUTORIA';
-      cell(x,row,column,h,tutor ? rgb(.93,.89,.97) : rgb(.86,.95,.93));
+      cell(x,row,column,h,tutor ? rgb(.92,.94,.97) : rgb(.86,.95,.93));
       const details=[s.titulo,!tutor && s.participantes.join(' / '),!tutor && s.ambiente_codigo].filter(Boolean);
       const lines=details.flatMap((line) => wrap(line,regular,7,column-8));
       const visible=Math.floor((h-4)/7);

@@ -3,6 +3,7 @@ import { Worker } from 'node:worker_threads';
 import db from '../config/db.js';
 import { atomic, conflict, idOf, invalid, notFound, one, periodOf, putRow, rows } from './database.js';
 import { getLoad } from './load.service.js';
+import { protectImportedSchedule } from './database.js';
 import { checkPlacement, normalizeSession } from './schedule.rules.js';
 
 const getSessions = async (period, tx) => (await rows(`
@@ -10,14 +11,18 @@ const getSessions = async (period, tx) => (await rows(`
     EXTRACT(EPOCH FROM s.hora_fin)::numeric / 3600 AS fin,
     CASE WHEN s.tipo='ACTIVIDAD_JP' THEN s.asignacion_id END AS actividad_jp_id,
     ARRAY(SELECT grupo_id FROM public.ocupacion_grupo WHERE sesion_id=s.id
-      UNION SELECT s.grupo_tutoria_id WHERE s.grupo_tutoria_id IS NOT NULL ORDER BY 1) grupos,
+      UNION SELECT s.grupo_tutoria_id WHERE s.grupo_tutoria_id IS NOT NULL
+      UNION SELECT im.grupo_id WHERE im.id IS NOT NULL
+      UNION SELECT o.grupo_id FROM public.horario_materia_oferta x JOIN public.oferta_curso o ON o.id=x.oferta_id WHERE x.materia_id=im.id ORDER BY 1) grupos,
     ARRAY(SELECT docente_id FROM public.ocupacion_docente WHERE sesion_id=s.id
       UNION SELECT s.docente_id WHERE s.docente_id IS NOT NULL ORDER BY 1) docentes,
     d.nombres, d.apellidos, a.codigo ambiente_codigo, a.nombre ambiente_nombre,
+    im.origen->>'codigo' codigo_importado,im.origen->>'nombre' nombre_importado,im.estado estado_importado,
     jp.descripcion_actividad actividad
   FROM public.sesion_horario s LEFT JOIN public.docente d ON d.id=s.docente_id
   LEFT JOIN public.ambiente a ON a.id=s.ambiente_id
   LEFT JOIN public.asignacion_carga jp ON jp.id=s.asignacion_id AND s.tipo='ACTIVIDAD_JP'
+  LEFT JOIN public.horario_materia im ON im.id=s.materia_importada_id
   WHERE s.periodo_id=$1 ORDER BY s.dia,s.hora_inicio,s.id`,[period],tx)).map((s) => ({
     ...s, inicio: Number(s.inicio), fin: Number(s.fin),
     asignacion_id: s.tipo === 'ACTIVIDAD_JP' ? null : s.asignacion_id,
@@ -81,15 +86,20 @@ const persist = async (period, s, tx, id) => {
 };
 
 export const saveSession = (period, body, id) => atomic(async (tx) => {
+  await protectImportedSchedule(period,tx);
   await periodOf(period,tx,true);
   const ctx = await contextFor(period,tx);
   const key = id && idOf(id);
   if (key && !ctx.sesiones.some((s) => s.id === key)) notFound('No se encontró la sesión.');
   const s = normalized(body,ctx);
+  if (!key && ctx.docentes.some(d=>d.suspendido && d.docente_id===s.docente_id)) {
+    invalid('El docente está suspendido en este semestre. Sus sesiones guardadas se conservan; reactívalo para programar nuevas sesiones.');
+  }
   validate(s,ctx.sesiones.filter((item) => item.id !== key),ctx);
   return persist(period,s,tx,key);
 });
 export const removeSession = (period, id) => atomic(async (tx) => {
+  await protectImportedSchedule(period,tx);
   await periodOf(period,tx,true);
   const deleted = await one('DELETE FROM public.sesion_horario WHERE id=$1 AND periodo_id=$2 RETURNING id',[idOf(id),period],tx);
   if (!deleted) notFound('No se encontró la sesión.');
@@ -103,18 +113,22 @@ const scopeFor = (scope, ctx) => {
   if (!groups.length) invalid('El alcance no tiene grupos.');
   const ids = new Set(groups.map((g) => g.id));
   // El grupo ofertado determina la carrera tanto para la carga interna como para la externa.
-  const assignments = ctx.asignaciones.filter((a) => scope==='TODAS' || (a.ofertas.length && a.ofertas.every((o) => ids.has(o.grupo_id))));
+  const suspendedIds=new Set(ctx.docentes.filter(d=>d.suspendido).map(d=>d.id));
+  const suspended=ctx.asignaciones.filter(a=>suspendedIds.has(a.docente_periodo_id) && a.ofertas.some(o=>ids.has(o.grupo_id)));
+  const assignments = ctx.asignaciones.filter((a) => !suspendedIds.has(a.docente_periodo_id) &&
+    (scope==='TODAS' || (a.ofertas.length && a.ofertas.every((o) => ids.has(o.grupo_id)))));
   const assignmentIds = new Set(assignments.map((a) => a.id));
-  const cross = ctx.asignaciones.filter((a) => !assignmentIds.has(a.id) && a.ofertas.some((o) => ids.has(o.grupo_id)));
+  const cross = ctx.asignaciones.filter((a) => !suspendedIds.has(a.docente_periodo_id) && !assignmentIds.has(a.id) && a.ofertas.some((o) => ids.has(o.grupo_id)));
   const editable = ctx.sesiones.filter((s) => s.tipo === 'CLASE' ? assignmentIds.has(s.asignacion_id)
     : s.tipo === 'TUTORIA' && s.grupos.every((id) => ids.has(id)));
-  return { groups, assignments, cross, editable, fixed: ctx.sesiones.filter((s) => !editable.includes(s)) };
+  return { groups, assignments, cross, suspended, editable, fixed: ctx.sesiones.filter((s) => !editable.includes(s)) };
 };
 const version = (ctx) => createHash('sha256').update(JSON.stringify(ctx)).digest('hex');
 const executionLimit = () => Math.min(15000,Math.max(500,Number(process.env.SCHEDULE_TIMEOUT_MS) || 2500));
 let generating = false;
 
 export const proposeSchedule = async (period, body) => {
+  await protectImportedSchedule(period);
   if (generating) conflict('Ya se está generando una propuesta. Espera a que termine.');
   generating = true;
   try {
@@ -146,6 +160,7 @@ export const proposeSchedule = async (period, body) => {
 };
 
 export const applySchedule = (period, body) => atomic(async (tx) => {
+  await protectImportedSchedule(period,tx);
   await periodOf(period,tx,true);
   const ctx = await contextFor(period,tx);
   if (body?.version !== version(ctx)) conflict('La carga o el horario cambiaron. Genera una propuesta actualizada.');
