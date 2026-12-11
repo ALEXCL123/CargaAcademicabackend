@@ -10,16 +10,16 @@ export const listDirectedCourses = (period,tx,career=null) => rows(`
   FROM public.curso_dirigido cd
   JOIN public.docente_periodo d ON d.id=cd.docente_periodo_id
   JOIN public.docente p ON p.id=d.docente_id
-  JOIN public.asignatura a ON a.id=cd.asignatura_id
+  JOIN public.asignatura_semestral a ON a.id=cd.asignatura_id AND a.periodo_id=cd.periodo_id
   JOIN public.plan_estudio pl ON pl.id=a.plan_id
   JOIN public.carrera c ON c.id=cd.carrera_id
   WHERE cd.periodo_id=$1 AND ($2::bigint IS NULL OR cd.carrera_id=$2)
   ORDER BY a.codigo,p.nombre_completo,cd.id`,[idOf(period),career],tx);
 
-const courseChoices=(career,tx)=>rows(`
-  SELECT a.id,a.codigo,a.nombre,pl.codigo plan FROM public.asignatura a
+const courseChoices=(period,career,tx)=>rows(`
+  SELECT a.id,a.codigo,a.nombre,pl.codigo plan FROM public.asignatura_semestral a
   JOIN public.plan_estudio pl ON pl.id=a.plan_id
-  WHERE pl.carrera_id=$1 AND a.activa ORDER BY a.codigo,pl.codigo`,[career],tx);
+  WHERE pl.carrera_id=$1 AND a.periodo_id=$2 AND a.activa ORDER BY a.codigo,pl.codigo`,[career,period],tx);
 const teacherChoices=async(period,tx)=>rows(`
   SELECT d.id,p.nombre_completo nombre FROM public.docente_periodo d
   JOIN public.docente p ON p.id=d.docente_id
@@ -30,7 +30,7 @@ const teacherChoices=async(period,tx)=>rows(`
 export const readDirectedCourses = async (periodId,careerId) => {
   const period=await periodOf(periodId),career=idOf(careerId);
   const [registros,asignaturas,docentes]=await Promise.all([
-    listDirectedCourses(period.id,undefined,career),courseChoices(career),teacherChoices(period.id),
+    listDirectedCourses(period.id,undefined,career),courseChoices(period.id,career),teacherChoices(period.id),
   ]);
   return {registros,asignaturas,docentes,horas:directedCourseHours,
     editable:period.estado==='ABIERTO'&&period.horario_estado!=='FINALIZADO'};
@@ -51,9 +51,13 @@ const lookup=async(period,career,id,tx)=>{
 export const saveDirectedCourse = (periodId,careerId,body,id) => atomic(async tx=>{
   const period=await editablePeriod(periodId,tx),career=idOf(careerId);
   const course=idOf(body?.asignatura_id),teacher=idOf(body?.docente_periodo_id);
-  if(!(await courseChoices(career,tx)).some(item=>item.id===course))invalid('Selecciona una asignatura activa de la escuela.');
+  if(!(await courseChoices(period,career,tx)).some(item=>item.id===course))invalid('Selecciona una asignatura activa de la escuela.');
   if(!(await teacherChoices(period,tx)).some(item=>item.id===teacher))invalid('Selecciona un docente activo con docencia en el semestre.');
   const previous=id?await lookup(period,career,id,tx):null;
+  const duplicate=await one(`SELECT 1 FROM public.curso_dirigido
+    WHERE periodo_id=$1 AND carrera_id=$2 AND asignatura_id=$3 AND id IS DISTINCT FROM $4::bigint`,
+    [period,career,course,previous],tx);
+  if(duplicate)conflict('Ya existe un dirigido de esta asignatura en la escuela y semestre.');
   const [record]=previous
     ?await rows(`UPDATE public.curso_dirigido SET asignatura_id=$2,docente_periodo_id=$3
       WHERE id=$1 RETURNING *`,[previous,course,teacher],tx)

@@ -79,6 +79,8 @@ export const removeAcademicPeriod=async(label='2026-II',{execute=false}={})=>{
   await sqlRows('DELETE FROM public.grupo_academico WHERE periodo_id=$1',[period.id],transaction);
   await sqlRows('DELETE FROM public.curso_dirigido WHERE periodo_id=$1',[period.id],transaction);
   await sqlRows('DELETE FROM public.docente_periodo WHERE periodo_id=$1',[period.id],transaction);
+  await sqlRows('DELETE FROM public.periodo_asignatura_registro WHERE periodo_id=$1',[period.id],transaction);
+  await sqlRows('DELETE FROM public.periodo_fusion_permitida WHERE periodo_id=$1',[period.id],transaction);
 
   const remaining=await countPeriodTables(period.id,transaction);
   if(remaining.length)throw new Error('La transacción encontró registros dependientes fuera del orden previsto: '+JSON.stringify(remaining));

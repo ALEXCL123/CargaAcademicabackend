@@ -3,6 +3,7 @@ import { Worker } from 'node:worker_threads';
 import db from '../config/db.js';
 import { atomic, conflict, idOf, invalid, notFound, one, periodOf, putRow, rows } from './database.js';
 import { getLoad } from './load.service.js';
+import { visibleMatter } from './schedule-fusion.service.js';
 import { protectImportedSchedule } from './database.js';
 import { checkPlacement, normalizeSession } from './schedule.rules.js';
 
@@ -23,7 +24,7 @@ const getSessions = async (period, tx) => (await rows(`
   LEFT JOIN public.ambiente a ON a.id=s.ambiente_id
   LEFT JOIN public.asignacion_carga jp ON jp.id=s.asignacion_id AND s.tipo='ACTIVIDAD_JP'
   LEFT JOIN public.horario_materia im ON im.id=s.materia_importada_id
-  WHERE s.periodo_id=$1 ORDER BY s.dia,s.hora_inicio,s.id`,[period],tx)).map((s) => ({
+  WHERE s.periodo_id=$1 AND ${visibleMatter('im')} ORDER BY s.dia,s.hora_inicio,s.id`,[period],tx)).map((s) => ({
     ...s, inicio: Number(s.inicio), fin: Number(s.fin),
     asignacion_id: s.tipo === 'ACTIVIDAD_JP' ? null : s.asignacion_id,
     excepcion: s.excepcion ?? (s.excepcion_duracion ? s.observaciones || 'Excepción registrada' : null),

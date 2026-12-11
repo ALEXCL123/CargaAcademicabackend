@@ -34,7 +34,11 @@ export const importCourses=(source,{periodId,dryRun=false}={})=>atomic(async tx=
   const career=matches[0];
   const plans=await rows('SELECT id FROM public.plan_estudio WHERE carrera_id=$1 AND (lower(btrim(codigo))=lower($2) OR lower(btrim(nombre))=lower($2))',[career.id,record.plan],tx);
   if(plans.length>1)invalid('Malla ambigua para '+record.escuela_profesional+': '+record.plan);
-  const current=plans.length?await rows('SELECT id,plan_id,activa activo,codigo,nombre,ciclo,creditos,horas_teoria teoria,horas_practica practica,horas_laboratorio laboratorio,horas_computables horas FROM public.asignatura WHERE plan_id=$1 AND upper(codigo)=upper($2)',[plans[0].id,record.codigo],tx):[];
+  const source=periodId?'asignatura_semestral':'asignatura';
+  const current=plans.length?await rows(`SELECT id,plan_id,activa activo,codigo,nombre,ciclo,creditos,horas_teoria teoria,
+    horas_practica practica,horas_laboratorio laboratorio,horas_computables horas FROM public.${source}
+    WHERE plan_id=$1 AND upper(codigo)=upper($2)${periodId?' AND periodo_id=$3':''}`,
+    [plans[0].id,record.codigo,...(periodId?[periodId]:[])],tx):[];
   const info={escuela:career.nombre,malla:record.plan,codigo:record.codigo};
   if(current.length>1){result.diferencias.push({...info,motivo:'Hay varios registros del mismo código en la malla.',ids:current.map(c=>c.id)});continue;}
   if(current.length){

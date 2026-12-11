@@ -24,7 +24,7 @@ export const idOf = (value) => {
 export const periodOf = async (id, transaction, writable = false) => {
   const period = await one(`SELECT id, anio, numero AS semestre, fecha_inicio AS inicio, fecha_fin AS fin,
     CASE WHEN estado='FINALIZADO' THEN 'CERRADO' ELSE 'ABIERTO' END AS estado,
-    activo, carga_completa, encabezado,horario_estado,carga_generada_en,
+    activo, carga_completa, encabezado,horario_estado,carga_generada_en,registro_semestral,
     EXISTS(SELECT 1 FROM public.horario_importacion i WHERE i.periodo_id=periodo_academico.id) horario_importado
     FROM public.periodo_academico WHERE id=$1`, [idOf(id)], transaction);
   if (!period) notFound('No se encontró el período.');

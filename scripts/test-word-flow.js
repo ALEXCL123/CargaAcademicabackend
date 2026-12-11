@@ -512,60 +512,150 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     const confirmed=await post(url+'/confirmar',{},200);
     assert.ok(confirmed.sesiones.every(b=>b.inicio===7&&b.fin===9));
   });
-  await t.test('autorizar una fusión exige las mismas horas oficiales y créditos',async()=>{
+  await t.test('Fusiones: aplica filas documentadas, consolida con confirmación y cuenta la carga una vez',async()=>{
     const term=await post('/periodos',{nombre:'2092-I'});
-    const base='/periodos/'+term.id+'/fusiones';
-    const course=(codigo,plan,practica,creditos)=>post('/catalogos/asignaturas/ficha',{
-      carrera_id:eiib.id,codigo,plan,nombre:'Didáctica de prueba',ciclo:5,teoria:2,practica,laboratorio:0,creditos,
-    });
-    const first=await course('EIF501','Prueba Fusión Nueva',3,3);
-    const different=await course('EIF501','Prueba Fusión Antigua',4,4);
-    const same=await course('EIF502','Prueba Fusión Nueva',3,3);
-    const another=await course('EIF503','Prueba Fusión Nueva',3,3);
-    const doc=await post('/catalogos/documentos',{tipo:'RESOLUCION',numero:'Prueba fusión horas y créditos'});
-    const pdf=await PDFDocument.create();
-    pdf.addPage();
-    await check(api.put('/api/documentos/'+doc.id+'/pdf').set('Content-Type','application/pdf')
-      .set('X-Filename','prueba.pdf').send(Buffer.from(await pdf.save())),200);
-    const payload={asignatura_ids:[first.id,different.id],resolucion_id:doc.id};
-    const failure=await post(base,payload,422);
-    assert.equal(failure.code,'FUSION_COURSE_MISMATCH');
-    assert.match(failure.message,/No coincide el total de horas/);
-    assert.match(failure.message,/No coincide la cantidad de créditos/);
-    assert.match(failure.message,/Nueva: 5 h/);
-    assert.match(failure.message,/Antigua: 4/);
-    assert.equal((await get(base)).length,0);
-    const result=await post(base,{...payload,asignatura_ids:[first.id,same.id]});
-    assert.equal(result.horas_compartidas,5);
-    await put(base+'/'+result.id,payload,422);
-    assert.deepEqual((await get(base))[0].cursos.map(item=>item.id),[first.id,same.id]);
-    const legacyBody={...payload,asignatura_ids:[same.id,another.id]};
-    const legacy=await post(base,{...legacyBody,horas_compartidas:8});
-    assert.equal(legacy.horas_compartidas,5);
-    await db.query('UPDATE public.fusion SET horas_compartidas=2 WHERE id=$1',{bind:[legacy.id]});
-    assert.equal((await put(base+'/'+legacy.id,legacyBody)).horas_compartidas,2);
-
     const root='/periodos/'+term.id;
+    const base=root+'/fusiones';
+    const course=(codigo,plan,practica,creditos)=>post('/catalogos/asignaturas/ficha',{
+      carrera_id:eiib.id,codigo,plan,nombre:'Curso '+codigo,ciclo:1,teoria:2,practica,laboratorio:0,creditos,periodo_id:term.id,
+    });
+    const a=await course('AEI42','Plan de prueba 2022',3,4);
+    const b=await course('EI501','Plan de prueba 2019',1,2);
+    const c=await course('TST21','Plan de prueba 2019',1,3);
+    const d=await course('TST22','Plan de prueba 2022',2,2);
+    const e=await course('TST23','Plan de prueba 2022',2,4);
+    const registry=root+'/combinaciones-permitidas/'+eiib.id;
+    const keyPath=key=>registry+'/'+encodeURIComponent(key);
+    const select=({id,codigo,nombre})=>({codigo,nombre,asignatura_id:id});
+    await post(registry,{cursos:[select(a)]},422);
+    await post(registry,{cursos:[select(a),select(a)]},422);
+    const pair=await post(registry,{cursos:[select(a),select(b)]});
+    await post(registry,{cursos:[select(b),select(a)]},409);
+    const custom=await post(registry,{cursos:[select(d),select(c)]});
+    await put(keyPath(custom.id),{cursos:[select(b),select(a)]},409);
+    const edited=await put(keyPath(custom.id),{cursos:[...custom.cursos,select(e)]});
+    assert.equal(edited.id,custom.id);
+    assert.equal(edited.clave,'TST21/TST22/TST23');
+    const otherSchool=careers.find(item=>item.codigo==='CPG');
+    await post('/periodos/'+term.id+'/combinaciones-permitidas/'+otherSchool.id,{cursos:[select(c),select(d)]},422);
+    await post('/periodos/'+term.id+'/combinaciones-permitidas/'+otherSchool.id,{cursos:[
+      {codigo:c.codigo,nombre:c.nombre},{codigo:'MANUAL0',nombre:'Curso manual'},
+    ]},422);
+    await put(keyPath(edited.id),{cursos:[{...edited.cursos[0],codigo:'TST24'},...edited.cursos.slice(1)]},422);
+    const corrected=await put(keyPath(edited.id),{cursos:[
+      {...edited.cursos[0],codigo:'TST24',nombre:'Nombre corregido',asignatura_id:null},...edited.cursos.slice(1),
+    ]});
+    assert.equal(corrected.id,edited.id);
+    assert.equal(corrected.cursos[0].id,edited.cursos[0].id);
+    assert.equal(corrected.clave,'TST21/TST23/TST24');
+    assert.equal((await get('/catalogos/asignaturas/'+d.id)).codigo,d.codigo);
+    const seed=[{id:'f1211c37-6c70-4cc9-8bb8-2190a6ef6371',codigo:'AEI11',nombre:'Cultura de crianza'},{id:'f1211c37-6c70-4cc9-8bb8-2190a6ef6372',codigo:'',nombre:'Fundamentos de la educación',nota:'Verificar'},
+      {id:'f1211c37-6c70-4cc9-8bb8-2190a6ef6373',codigo:'',nombre:'Cultura de crianza 2019',nota:'Verificar'}];
+    const [[draft]]=await db.query(`INSERT INTO public.periodo_fusion_permitida(periodo_id,escuela,combinacion,cursos)
+      VALUES ($1,'EIIB',NULL,$2::jsonb) RETURNING id`,{bind:[term.id,JSON.stringify(seed)]});
+    const partial=await put(keyPath(draft.id),{cursos:[seed[0],{...seed[1],codigo:'EI101'},seed[2]]});
+    assert.equal(partial.clave,null);
+    assert.equal(partial.cursos[1].nota,undefined);
+    assert.equal(partial.cursos[2].nota,'Verificar');
     await put(root+'/personal/'+fixed.persona.id,profile);
     const zip=await JSZip.loadAsync(await makeWord());
     const xml=await zip.file('word/document.xml').async('string');
-    zip.file('word/document.xml',xml.replace('TST1 Curso fijo','EIF501 Didáctica de prueba / EIF502 Didáctica de prueba')
-      .replace('TST2 Curso pendiente','').replace('TST4 Otro curso pendiente','').replace('TUTORÍA',''));
+    zip.file('word/document.xml',xml.replace('TST1 Curso fijo','AEI42 Planificación curricular')
+      .replace('TST2 Curso pendiente','EI501 Teoría del diseño curricular II')
+      .replace('TST4 Otro curso pendiente','AEI11 Cultura de crianza</w:t></w:r></w:p><w:p><w:r><w:t>Dr. Fijo Prueba')
+      .replace('TUTORÍA',''));
     const word=await zip.generateAsync({type:'nodebuffer'});
     const preview=await check(api.post('/api'+root+'/importaciones/word?carrera_id='+eiib.id)
       .set('Content-Type','application/vnd.openxmlformats-officedocument.wordprocessingml.document')
       .set('X-Filename','fusion.docx').send(word),200);
-    const unit=preview.unidades.find(item=>item.codigo==='EIF501');
     const imported=root+'/importaciones/'+preview.id;
-    await put(imported,{resoluciones:{[unit.clave]:{...unit.seleccion,fusion_id:result.id,
-      nombres:{EIF501:'Didáctica de prueba',EIF502:'Didáctica de prueba'}}}});
-    await post(imported+'/confirmar',{},200);
+    const before=await post(imported+'/confirmar',{},200);
+    const courseByCode=code=>before.materias.find(item=>item.asignaturas[0]?.codigo===code);
+    const main=courseByCode('AEI42'), side=courseByCode('EI501'), third=courseByCode('AEI11');
+    const payload={carrera_id:eiib.id,materia_principal_id:main.id,combinacion:pair.id};
+    await post(base,{...payload,combinacion:'AEI42/AEI11'},422);
+    const proposed=await post(base,payload,200);
+    assert.ok(proposed.confirmacion);
+    assert.deepEqual(proposed.consolidar.map(item=>item.id),[side.id]);
+    assert.equal((await get(root+'/fusiones-programadas?carrera_id='+eiib.id)).programadas.length,0);
+    await post(base,{...payload,confirmacion:proposed.confirmacion});
+    await post(base,payload,409);
+    await post(base,{...payload,materia_principal_id:third.id,combinacion:draft.id},422);
+    const triple=await put(keyPath(draft.id),{cursos:[...partial.cursos.slice(0,2),{...partial.cursos[2],codigo:'EI102'}]});
+    assert.equal(triple.id,draft.id);
+    assert.equal(triple.clave,'AEI11/EI101/EI102');
+    assert.equal((await get(root+'/fusiones-programadas?carrera_id='+eiib.id)).pendientes.length,0);
+    await post(base,{...payload,materia_principal_id:third.id,combinacion:triple.id});
+    const after=await get(imported);
+    assert.deepEqual(after.sesiones.filter(item=>item.materia_importada_id===main.id),
+      before.sesiones.filter(item=>item.materia_importada_id===main.id));
+    assert.ok(!after.sesiones.some(item=>item.materia_importada_id===side.id));
+    assert.equal(after.materias.find(item=>item.id===third.id).fusion_programada.length,3);
+
     await post(root+'/horario-importado/finalizar',{},200);
     await post(root+'/horario-importado/generar-carga',{},200);
+    await post(root+'/horario-importado/generar-carga',{},200);
     const report=await get(root+'/reportes/carga');
-    const teacher=report.hojas.flatMap(sheet=>sheet.docentes).find(row=>row.filas.some(item=>item.codigo==='EIF501'));
-    assert.equal(teacher.total,5);
-    assert.equal(teacher.filas.filter(item=>item.contabiliza).length,1);
+    const teacher=report.hojas.flatMap(sheet=>sheet.docentes).find(row=>row.filas.some(item=>item.codigo==='AEI42'));
+    assert.equal(teacher.total,4);
+    assert.deepEqual(teacher.filas.filter(item=>item.contabiliza).map(item=>[item.codigo,item.horas]).sort(),
+      [['AEI11',2],['AEI42',2]]);
+    assert.deepEqual(teacher.filas.filter(item=>item.fusion_informativa).map(item=>[item.codigo,item.horas]).sort(),
+      [['EI101',null],['EI102',null],['EI501',null]]);
+
+    const assignments=async id=>(await get('/catalogos/asignaturas?activos=1&periodo_id='+id)).items.map(({periodo_id,...course})=>course);
+    const profiles=async id=>(await db.query(`SELECT to_jsonb(d)-'id'-'periodo_id' ficha
+      FROM public.docente_periodo d WHERE periodo_id=$1 ORDER BY docente_id`,{bind:[id]}))[0];
+    const combinations=id=>get('/periodos/'+id+'/fusiones-programadas?carrera_id='+eiib.id);
+    const preserved=await get(imported);
+    await del(keyPath(pair.id));
+    await put(keyPath(triple.id),{cursos:triple.cursos.slice(1)});
+    await post(base,payload,422);
+    await post(base,{...payload,materia_principal_id:third.id,combinacion:triple.id},422);
+    assert.deepEqual((await get(imported)).sesiones,preserved.sesiones);
+    assert.deepEqual((await get(imported)).materias.map(row=>row.fusion_programada),
+      preserved.materias.map(row=>row.fusion_programada));
+    assert.deepEqual(await get(root+'/reportes/carga'),report);
+    const sourceCourses=await assignments(term.id);
+    const sourceProfiles=await profiles(term.id);
+    const sourceCombinations=(await combinations(term.id)).combinaciones;
+    assert.equal(sourceCourses.length,5);
+    assert.ok(sourceCourses.every(course=>course.laboratorio===0 && course.horas>0));
+    assert.equal(sourceProfiles.length,1);
+    assert.deepEqual(sourceCombinations.map(row=>row.clave),['EI101/EI102','TST21/TST23/TST24']);
+    const values=records=>records.map(({clave,cursos})=>[clave,cursos.map(({id,...course})=>course)]);
+    const checks=['copiar_asignaturas','copiar_docentes','copiar_fusiones'];
+    for(let mask=0;mask<8;mask++){
+      const options=Object.fromEntries(checks.map((key,index)=>[key,Boolean(mask&(1<<index))]));
+      const cloned=await post('/periodos',{nombre:(2100+mask)+'-I',copiar_desde:term.id,...options});
+      assert.deepEqual(await assignments(cloned.id),options.copiar_asignaturas ? sourceCourses : []);
+      assert.deepEqual(await profiles(cloned.id),options.copiar_docentes ? sourceProfiles : []);
+      const fusions=await combinations(cloned.id);
+      assert.deepEqual(values(fusions.combinaciones),options.copiar_fusiones ? values(sourceCombinations) : []);
+      if(mask===7){
+        const copied=fusions.combinaciones.find(row=>row.clave===corrected.clave);
+        assert.notEqual(copied.id,corrected.id);
+        await del('/periodos/'+cloned.id+'/combinaciones-permitidas/'+eiib.id+'/'+copied.id);
+        assert.deepEqual((await combinations(term.id)).combinaciones,sourceCombinations);
+        const isolated=await put('/catalogos/asignaturas/ficha/'+a.id,{
+          periodo_id:cloned.id,carrera_id:eiib.id,plan:'Malla temporal de validación',
+          codigo:'TST-SEM-EDIT',nombre:'Ficha aislada de prueba',ciclo:2,creditos:2,teoria:1,practica:2,laboratorio:0,
+        });
+        assert.equal(isolated.codigo,'TST-SEM-EDIT');
+        assert.equal(isolated.ciclo,2);
+        assert.equal(Number(isolated.creditos),2);
+        assert.equal(isolated.horas,3);
+        assert.notEqual(isolated.plan_id,sourceCourses.find(course=>course.id===a.id).plan_id);
+        assert.deepEqual(await assignments(term.id),sourceCourses);
+      }
+      assert.deepEqual(fusions.programadas,[]);
+      assert.deepEqual(fusions.historicas,[]);
+      const impact=await get('/periodos/'+cloned.id+'/impacto-eliminacion');
+      for(const group of ['importaciones','bloques','asignaturas_horario','asignaciones','dirigidos','carga_generada','ofertas','grupos','fusiones']){
+        assert.equal(impact.conteos[group],0,group);
+      }
+      assert.equal(impact.contiene_datos,mask!==0);
+    }
   });
   await t.test('EIE02 suma 2 horas antes de finalizar y se exporta como DIRIGIDO una sola vez',async()=>{
     const term=await post('/periodos',{nombre:'2093-I'});
@@ -574,7 +664,7 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     const teacher=await post(root+'/personal',{nombres:'Mg. Dirigida',apellidos:'Prueba',tipo:'CONTRATADO',
       condicion:'C 36 Hrs',jornada:18,situacion:'DOCENCIA',carrera_referencia_id:eiib.id,carrera_reporte_id:eiib.id});
     const course=await post('/catalogos/asignaturas/ficha',{codigo:'EIE02',nombre:'Dibujo y Pintura',
-      carrera_id:eiib.id,plan:'Prueba de dirigido',ciclo:6,creditos:2,teoria:1,practica:1,laboratorio:0});
+      periodo_id:term.id,carrera_id:eiib.id,plan:'Prueba de dirigido',ciclo:6,creditos:2,teoria:1,practica:1,laboratorio:0});
     const zip=await JSZip.loadAsync(await makeWord());
     const xml=await zip.file('word/document.xml').async('string');
     zip.file('word/document.xml',xml.replaceAll('Dr. Fijo Prueba',teacherName)

@@ -1,3 +1,4 @@
+import { deletePeriod, inspectPeriodDeletion } from '../services/period-deletion.service.js';
 import * as directed from '../services/directed-courses.service.js';
 import * as catalog from '../services/catalog.service.js';
 import { deleteCourse, inspectCourseDeletion } from '../services/course-deletion.service.js';
@@ -5,6 +6,8 @@ import * as load from '../services/load.service.js';
 import * as schedule from '../services/schedule.service.js';
 import * as documents from '../services/documents.service.js';
 import * as fusion from '../services/fusion.service.js';
+import { removePermittedCombination, savePermittedCombination } from '../services/permitted-fusion.service.js';
+import { getScheduleFusions, saveScheduleFusion } from '../services/schedule-fusion.service.js';
 import * as reports from '../services/reports.service.js';
 import * as externalStaff from '../services/external-staff.service.js';
 import { deleteTeacher, inspectTeacherDeletion } from '../services/teacher-deletion.service.js';
@@ -17,6 +20,8 @@ export const editConfig = async (req,res) => res.json(await catalog.saveConfig(r
 export const periods = async (req,res) => res.json(await catalog.listPeriods());
 export const savePeriod = async (req,res) => res.status(req.params.id ? 200 : 201).json(await catalog.savePeriod(req.body,req.params.id));
 export const activatePeriod = async (req,res) => res.json(await catalog.activatePeriod(req.params.id));
+export const periodDeletionImpact = async (req,res) => res.json(await inspectPeriodDeletion(req.params.id));
+export const removePeriod = async (req,res) => { await deletePeriod(req.params.id,req.body); res.sendStatus(204); };
 export const closePeriod = async (req,res) => res.json(await schedule.closePeriod(req.params.id));
 export const list = async (req,res) => res.json(await catalog.list(req.params.resource,req.query));
 export const detail = async (req,res) => res.json(await catalog.detail(req.params.resource,req.params.id));
@@ -25,6 +30,7 @@ export const remove = async (req,res) => { await catalog.remove(req.params.resou
 export const uploadPdf = async (req,res) => res.json(await documents.uploadPdf(req.params.id,req.get('X-Filename'),req.body));
 export const readPdf = async (req,res) => send(res,await documents.readPdf(req.params.id),'application/pdf','documento.pdf');
 export const staff = async (req,res) => res.status(req.params.id ? 200 : 201).json(await catalog.saveStaff(req.params.period,req.body,req.params.id));
+export const removeSemesterCourse = async (req,res) => { await catalog.removeSemesterCourse(req.params.period,req.params.id); res.sendStatus(204); };
 export const saveCourse = async (req,res) => res.status(req.params.id ? 200 : 201).json(await catalog.saveCourse(req.body,req.params.id));
 export const courseDeletionImpact = async (req,res) => res.json(await inspectCourseDeletion(req.params.id));
 export const removeCourse = async (req,res) => { await deleteCourse(req.params.id,req.body?.revision); res.sendStatus(204); };
@@ -56,7 +62,19 @@ export const changeCourseOffers = async (req,res) => res.json(await catalog.chan
 export const offerCourses = async (req,res) => res.json(await catalog.offerCourses(req.params.period,req.body));
 export const fusions = async (req,res) => res.json(await fusion.listFusions(req.params.period));
 export const removeFusion = async (req,res) => { await fusion.removeFusion(req.params.period,req.params.id); res.sendStatus(204); };
-export const authorizeFusion = async (req,res) => res.status(req.params.id ? 200 : 201).json(await fusion.authorizeFusion(req.params.period,req.body,req.params.id));
+export const scheduleFusions = async (req,res) => res.json(await getScheduleFusions(req.params.period,req.query.carrera_id));
+export const createPermittedFusion = async (req,res) =>
+  res.status(201).json(await savePermittedCombination(req.params.period,req.params.career,req.body));
+export const updatePermittedFusion = async (req,res) =>
+  res.json(await savePermittedCombination(req.params.period,req.params.career,req.body,req.params.key));
+export const deletePermittedFusion = async (req,res) => {
+  await removePermittedCombination(req.params.period,req.params.career,req.params.key);
+  res.sendStatus(204);
+};
+export const authorizeFusion = async (req,res) => {
+  const result = await saveScheduleFusion(req.params.period,req.body);
+  res.status(result.fusion ? 201 : 200).json(result);
+};
 export const readLoad = async (req,res) => res.json(await load.getLoad(req.params.period));
 export const saveAssignment = async (req,res) => res.status(req.params.id ? 200 : 201).json(await load.saveAssignment(req.params.period,req.body,req.params.id));
 export const removeAssignment = async (req,res) => { await load.removeAssignment(req.params.period,req.params.id,req.body); res.sendStatus(204); };

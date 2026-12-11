@@ -1,4 +1,6 @@
 import { findCombination, listFusions } from './fusion.service.js';
+import { visibleMatter } from './schedule-fusion.service.js';
+import { matchesPermittedFusion, permittedFusionsForPeriod } from './fusion-equivalences.js';
 import { atomic, conflict, idOf, invalid, localDepartmentId, notFound, one, periodOf, putRow, rows } from './database.js';
 import { protectImportedSchedule } from './database.js';
 import { directedAssignmentId, listDirectedCourses } from './directed-courses.service.js';
@@ -15,7 +17,7 @@ export const getOffers = (period, tx) => rows(`
   JOIN public.grupo_academico g ON g.id=o.grupo_id
   JOIN public.plan_estudio p ON p.id=g.plan_id
   JOIN public.carrera c ON c.id=p.carrera_id
-  JOIN public.asignatura a ON a.id=o.asignatura_id
+  JOIN public.asignatura_semestral a ON a.id=o.asignatura_id AND a.periodo_id=o.periodo_id
   LEFT JOIN public.asignacion_oferta ao ON ao.oferta_id=o.id AND ao.rol='DOCENTE'
   WHERE o.periodo_id=$1 ORDER BY c.codigo,g.ciclo,g.seccion,a.codigo,o.id`,[period],tx);
 
@@ -42,14 +44,15 @@ export const getTeachingStaff = async (period, tx, includeExternal = false) => r
   ) ORDER BY COALESCE(p.apellidos,p.nombre_completo),p.nombres,p.id`,[period,await localDepartmentId(tx),includeExternal],tx);
 
 const getAssignments = (period, tx) => rows(`
-  SELECT a.*,f.horas_compartidas horas_fusion,f.nombre fusion_nombre,f.resolucion_id documento_id,d.numero resolucion,(d.contenido_pdf IS NOT NULL) AS fusion_pdf,f.habilitada AS fusion_habilitada,
+  SELECT a.*,(f.detalle_legacy->>'horas_compartidas')::int horas_fusion,f.detalle_legacy->>'nombre' fusion_nombre,
+    f.detalle_legacy->>'resolucion_id' documento_id,f.detalle_legacy->>'numero' resolucion,
+    (f.detalle_legacy->>'autorizada')::boolean fusion_pdf,(f.detalle_legacy->>'habilitada')::boolean fusion_habilitada,
     COALESCE((SELECT array_agg(j.docente_periodo_id ORDER BY j.docente_periodo_id)
       FROM public.asignacion_jp j WHERE j.asignacion_id=a.id),ARRAY[]::bigint[]) jp_ids,
     (SELECT count(*)::int FROM public.sesion_horario s WHERE s.asignacion_id=a.id) sesiones,
     (SELECT COALESCE(sum(extract(epoch FROM (s.hora_fin-s.hora_inicio))/3600),0)::float8
       FROM public.sesion_horario s WHERE s.asignacion_id=a.id AND s.tipo='CLASE') horas_programadas
-  FROM public.asignacion_carga a LEFT JOIN public.fusion f ON f.id=a.fusion_id
-  LEFT JOIN public.documento d ON d.id=f.resolucion_id
+  FROM public.asignacion_carga a LEFT JOIN public.horario_fusion f ON f.fusion_legacy_id=a.fusion_id
   WHERE a.periodo_id=$1 AND a.rol='DOCENTE' ORDER BY a.id`,[period],tx);
 
 export const summarizeTeacher = (teacher, assignments, activities) => {
@@ -98,8 +101,10 @@ export const getLoad = async (periodId, tx, { includeExternal = false } = {}) =>
     listDirectedCourses(period.id,tx),
   ]);
   if(period.horario_importado){
-    const linked=await rows(`SELECT DISTINCT m.asignacion_id,x.oferta_id FROM public.horario_materia m
-      LEFT JOIN public.horario_materia_oferta x ON x.materia_id=m.id WHERE m.periodo_id=$1 AND m.asignacion_id IS NOT NULL`,[period.id],tx);
+    const linked=await rows(`SELECT DISTINCT m.asignacion_id,x.oferta_id,f.cursos fusion_programada FROM public.horario_materia m
+      LEFT JOIN public.horario_fusion f ON f.materia_principal_id=m.id
+      LEFT JOIN public.horario_materia_oferta x ON x.materia_id=m.id
+      WHERE m.periodo_id=$1 AND m.asignacion_id IS NOT NULL AND ${visibleMatter('m')}`,[period.id],tx);
     const assignmentIds=new Set(linked.filter(item=>item.asignacion_id!=null).map(item=>String(item.asignacion_id)));
     const offerAssignments=new Map(linked.filter(item=>item.oferta_id!=null).map(item=>[String(item.oferta_id),String(item.asignacion_id)]));
     const contractedProfiles=new Set(docentes.filter(d=>d.tipo==='CONTRATADO').map(d=>d.id));
@@ -108,23 +113,30 @@ export const getLoad = async (periodId, tx, { includeExternal = false } = {}) =>
     const representedAssignments=new Set(ofertas.filter(o=>wordOfferIds.has(String(o.id))).map(o=>o.asignacion_id));
     const priorIds=new Set(raw.filter(a=>contractedProfiles.has(a.docente_periodo_id) &&
       !representedAssignments.has(a.id) && a.modalidad!=='ACTIVIDAD_JP').map(a=>a.id));
-    raw=raw.filter(item=>assignmentIds.has(String(item.id))||priorIds.has(item.id));
+    const consolidations=new Map(linked.filter(item=>item.fusion_programada).map(item=>[item.asignacion_id,item.fusion_programada]));
+    raw=raw.filter(item=>assignmentIds.has(String(item.id))||priorIds.has(item.id))
+      .map(item=>({...item,fusion_programada:consolidations.get(item.id)}));
     ofertas=ofertas.filter(offer=>offerAssignments.has(String(offer.id))||priorIds.has(offer.asignacion_id))
       .map(item=>({...item,asignacion_id:offerAssignments.get(String(item.id))??item.asignacion_id}));
 
-    const generated=await rows(`SELECT c.*,m.modalidad,m.origen,m.horas_academicas,
+    const generated=await rows(`SELECT c.*,m.modalidad,m.origen,m.horas_academicas,f.cursos fusion_programada,
       g.ciclo grupo_ciclo,g.seccion,g.etiqueta grupo_etiqueta,g.grupo_academico_id,g.malla_referencia,
       cr.id carrera_id,cr.codigo carrera,cr.nombre carrera_nombre,
-      COALESCE((SELECT json_agg(json_build_object('id',ai.id,'asignatura_id',ai.asignatura_id,'codigo',ai.codigo,
-        'nombre',ai.nombre,'ciclo',ai.ciclo,'creditos',ai.creditos,'teoria',ai.horas_teoria,
-        'practica',ai.horas_practica,'laboratorio',ai.horas_laboratorio) ORDER BY x.orden)
+      COALESCE((SELECT json_agg(json_build_object('id',ai.id,'asignatura_id',ai.asignatura_id,'codigo',COALESCE(r.codigo,ai.codigo),
+        'nombre',COALESCE(r.nombre,ai.nombre),'ciclo',COALESCE(r.ciclo,ai.ciclo),
+        'creditos',CASE WHEN r.id IS NULL THEN ai.creditos ELSE r.creditos END,
+        'teoria',CASE WHEN r.id IS NULL THEN ai.horas_teoria ELSE r.horas_teoria END,
+        'practica',CASE WHEN r.id IS NULL THEN ai.horas_practica ELSE r.horas_practica END,
+        'laboratorio',CASE WHEN r.id IS NULL THEN ai.horas_laboratorio ELSE r.horas_laboratorio END) ORDER BY x.orden)
         FROM public.horario_materia_asignatura x JOIN public.horario_asignatura_importada ai ON ai.id=x.asignatura_importada_id
+        LEFT JOIN public.asignatura_semestral r ON r.id=ai.asignatura_id AND r.periodo_id=ai.periodo_id
         WHERE x.materia_id=m.id),'[]'::json) asignaturas
       FROM public.carga_horario_generada c
       JOIN public.horario_materia m ON m.id=c.materia_importada_id
       JOIN public.horario_grupo_importado g ON g.id=m.grupo_importado_id
       JOIN public.carrera cr ON cr.id=g.carrera_id
-      WHERE c.periodo_id=$1 AND m.tipo='CLASE' ORDER BY c.id`,[period.id],tx);
+      LEFT JOIN public.horario_fusion f ON f.materia_principal_id=m.id
+      WHERE c.periodo_id=$1 AND m.tipo='CLASE' AND ${visibleMatter('m')} ORDER BY c.id`,[period.id],tx);
     for(const item of generated){
       const id='WORD-'+item.materia_importada_id;
       const subjects=Array.isArray(item.asignaturas)?item.asignaturas:[];
@@ -196,8 +208,8 @@ export const getLoad = async (periodId, tx, { includeExternal = false } = {}) =>
     avisos.push({tipo:'CODIGO_PERSONAL',id:d.id,docente_id:d.docente_id,motivo:d.nombre_completo+
       ': verifica la categoría y registra el código de personal en campos separados.'});
   }
-  const incomplete = await rows(`SELECT a.id,a.codigo,p.codigo AS plan FROM public.asignatura a JOIN public.plan_estudio p ON p.id=a.plan_id
-    WHERE a.activa AND (a.horas_computables IS NULL OR a.ciclo IS NULL)
+  const incomplete = await rows(`SELECT a.id,a.codigo,p.codigo AS plan FROM public.asignatura_semestral a JOIN public.plan_estudio p ON p.id=a.plan_id
+    WHERE a.periodo_id=$1 AND a.activa AND (a.horas_computables IS NULL OR a.ciclo IS NULL)
     AND (p.activo OR EXISTS (SELECT 1 FROM public.grupo_academico g WHERE g.periodo_id=$1 AND g.plan_id=p.id))
     AND NOT EXISTS (SELECT 1 FROM public.oferta_curso o WHERE o.periodo_id=$1 AND o.asignatura_id=a.id)
     ORDER BY p.codigo,a.codigo`,[period.id],tx);
@@ -262,19 +274,15 @@ const validateAssignment = async (period, body, id, tx, external) => {
   let fusion = null;
   let authorized = null;
   if (modalidad === 'FUSION') {
-    if (new Set(offers.map((o) => o.turno)).size !== 1) invalid('Los grupos de la fusión deben compartir franja.');
-    if (new Set(offers.map((o) => o.grupo_id)).size !== offers.length) invalid('La fusión requiere grupos distintos.');
-    if (offers.length!==2) invalid('Una fusión vincula dos cursos distintos.');
+    if (!matchesPermittedFusion(offers,await permittedFusionsForPeriod(await periodOf(period,tx),tx))) invalid('La combinación no figura en el cuadro de equivalencias de esta escuela.');
     authorized = await findCombination(period,offers.map((o) => o.asignatura_id),tx);
     if (body.fusion_id && String(body.fusion_id)!==authorized?.id) invalid('Las ofertas no corresponden a la combinación seleccionada.');
     if (authorized && !authorized.habilitada) invalid('Autoriza primero la combinación en Resoluciones y fusiones.');
-    const documento = authorized?.resolucion_id ?? idOf(body.documento_id);
-    const resolution = await one("SELECT id FROM public.documento WHERE id=$1 AND tipo='RESOLUCION' AND contenido_pdf IS NOT NULL",[documento],tx);
-    if (!resolution) invalid('Adjunta el PDF de la resolución antes de autorizar o asignar la fusión.');
+    if (!authorized) invalid('Guarda la combinación desde Fusiones con su curso del horario.');
+    const documento = authorized.resolucion_id;
     if (new Set(offers.map((o) => o.asignatura_id)).size!==offers.length) invalid('Selecciona cursos distintos.');
-    const hours = Number(authorized?.horas_compartidas ?? body.horas_fusion);
+    const hours = Number(authorized.horas_compartidas);
     if (!Number.isInteger(hours) || hours <= 0) invalid('La fusión requiere un total positivo de horas completas.');
-    if (!authorized && hours > 30) invalid('Indica entre 1 y 30 horas compartidas según la resolución.');
     fusion = { periodo_id: period, resolucion_id: documento, horas_compartidas: hours,
       nombre: 'Fusión ' + offers.map((offer) => offer.codigo).join(' / ').slice(0, 100), habilitada: true };
   }
@@ -302,7 +310,7 @@ export const saveAssignmentForPeriod = async (period, body, id, tx, { external =
     await rows('DELETE FROM public.asignacion_jp WHERE asignacion_id=$1',[old.id],tx);
 
   }
-  const fusion = data.fusion && (data.authorized ?? await putRow('fusion',data.fusion,tx));
+  const fusion = data.authorized;
   const assignment = await putRow('asignacion_carga',{
     periodo_id: period.id, docente_periodo_id: data.docente, docente_id: data.teacher.docente_id,
     rol: 'DOCENTE', modalidad: data.modalidad, horas_semanales: data.fusion?.horas_compartidas ?? data.hoursAssigned,
@@ -312,8 +320,6 @@ export const saveAssignmentForPeriod = async (period, body, id, tx, { external =
   for (const offer of data.offers) {
     await rows("INSERT INTO public.asignacion_oferta (asignacion_id,oferta_id,periodo_id,rol) VALUES($1,$2,$3,'DOCENTE')",
       [assignment.id,offer.id,period.id],tx);
-    if (fusion && !data.authorized) await rows('INSERT INTO public.fusion_asignatura (fusion_id,asignatura_id) VALUES($1,$2) ON CONFLICT DO NOTHING',
-      [fusion.id,offer.asignatura_id],tx);
   }
   for (const jp of data.jpIds) await rows('INSERT INTO public.asignacion_jp (asignacion_id,docente_periodo_id,periodo_id) VALUES($1,$2,$3)',[assignment.id,jp,period.id],tx);
   await rows('UPDATE public.periodo_academico SET carga_completa=false WHERE id=$1',[period.id],tx);

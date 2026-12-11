@@ -2,6 +2,7 @@ import { Op } from 'sequelize';
 import { models } from '../models/catalogs.js';
 import { atomic, conflict, idOf, invalid, localDepartmentId, notFound, one, periodOf, putRow, rows, turno } from './database.js';
 import { saveAssignmentForPeriod } from './load.service.js';
+import { copySemesterCourses, readSemesterCourse, registerSemesterCourse, writeSemesterCourse } from './semester-course.service.js';
 import { integerCredits } from '../utils/credits.js';
 import { teacherDocumentKey } from '../utils/teacher-identity.js';
 import { assertUniqueTeacher, reusableTeacher } from './teacher-identity.service.js';
@@ -64,6 +65,8 @@ export const list = async (resource, query) => {
   const page = Math.max(1, Math.min(100000, Number.parseInt(query.page, 10) || 1));
   const limit = Math.max(1, Math.min(100, Number.parseInt(query.limit, 10) || 30));
   const where = {};
+  const scopedCourse = table==='asignatura' && query.periodo_id;
+  if (scopedCourse) where.periodo_id=(await periodOf(query.periodo_id)).id;
   if (periodKey && query.periodo_id) where[periodKey] = idOf(query.periodo_id);
   if (table==='docente_periodo') where.tipo={ [Op.ne]:'EXTERNO' };
   if (table === 'actividad_jp' && query.periodo_id) {
@@ -104,7 +107,7 @@ export const list = async (resource, query) => {
   }
   const q = typeof query.q === 'string' ? query.q.trim().slice(0,100) : '';
   if (q && search.length) where[Op.or] = search.map((field) => ({ [field]: { [Op.iLike]: '%' + q.replace(/[\\%_]/g, '\\$&') + '%' } }));
-  const records = await models[table].findAndCountAll({ where, attributes: publicAttributes(table), order: [['id','ASC']], limit, offset: (page-1)*limit, raw: true });
+  const records = await models[scopedCourse?'asignatura_semestral':table].findAndCountAll({ where, attributes: publicAttributes(table), order: [['id','ASC']], limit, offset: (page-1)*limit, raw: true });
   let items=records.rows.map((row) => present(table, row));
   if (resource==='docentes-externos' && query.periodo_id && items.length) {
     const profiles=await rows(`SELECT id,docente_id,carrera_referencia_id,ambas_carreras,suspendido FROM public.docente_periodo
@@ -161,8 +164,9 @@ const validate = async (table, data, old, tx) => {
     }
   }
   if (table === 'oferta_curso') {
+    await registerSemesterCourse(data.periodo_id,data.asignatura_id,tx);
     const row = await one(`SELECT g.periodo_id,g.plan_id grupo_plan,g.ciclo grupo_ciclo,a.plan_id,a.ciclo, COALESCE(a.horas_computables,0) AS horas, a.activa AS activo
-      FROM public.grupo_academico g CROSS JOIN public.asignatura a WHERE g.id=$1 AND a.id=$2`,[data.grupo_id,data.asignatura_id],tx);
+      FROM public.grupo_academico g JOIN public.asignatura_semestral a ON a.periodo_id=g.periodo_id WHERE g.id=$1 AND a.id=$2`,[data.grupo_id,data.asignatura_id],tx);
     if (!row || String(row.periodo_id) !== data.periodo_id || row.grupo_plan !== row.plan_id || row.grupo_ciclo !== row.ciclo || row.horas <= 0 || (!old && !row.activo)) {
       invalid('El grupo y la asignatura deben compartir período, plan y ciclo. La asignatura debe estar activa y tener horas.');
     }
@@ -215,7 +219,7 @@ const validate = async (table, data, old, tx) => {
   }
   if (table === 'ambiente' && old && (String(data.carrera_id) !== String(old.carrera_id) || !data.activo || data.tipo !== old.tipo)) {
     await denyWhen(exists(`SELECT 1 FROM public.sesion_horario s JOIN public.periodo_academico p ON p.id=s.periodo_id
-      WHERE s.ambiente_id=$1 AND p.estado='BORRADOR' LIMIT 1`,[old.id],tx),
+      WHERE s.ambiente_id=$1 AND p.estado='BORRADOR' AND NOT EXISTS(SELECT 1 FROM public.periodo_asignatura_registro r WHERE r.periodo_id=o.periodo_id AND r.asignatura_id=o.asignatura_id) LIMIT 1`,[old.id],tx),
       'El ambiente tiene sesiones en un período abierto. Reubícalas primero.');
   }
   if (table === 'documento' && old) {
@@ -284,9 +288,11 @@ const saveCatalog = async (resource, body, id, tx, displayName) => {
   if (changedHours) {
     await rows(`UPDATE public.asignacion_carga ac SET horas_semanales=$2 FROM public.asignacion_oferta ao
       JOIN public.oferta_curso o ON o.id=ao.oferta_id JOIN public.periodo_academico p ON p.id=o.periodo_id
-      WHERE o.asignatura_id=$1 AND ao.asignacion_id=ac.id AND ac.modalidad='REGULAR' AND p.estado='BORRADOR'`,[old.id,data.horas],tx);
+      WHERE o.asignatura_id=$1 AND ao.asignacion_id=ac.id AND ac.modalidad='REGULAR' AND p.estado='BORRADOR'
+        AND NOT EXISTS(SELECT 1 FROM public.periodo_asignatura_registro r WHERE r.periodo_id=o.periodo_id AND r.asignatura_id=o.asignatura_id)`,[old.id,data.horas],tx);
     await rows(`UPDATE public.periodo_academico SET carga_completa=false WHERE estado='BORRADOR'
-      AND id IN (SELECT periodo_id FROM public.oferta_curso WHERE asignatura_id=$1)`,[old.id],tx);
+      AND id IN (SELECT o.periodo_id FROM public.oferta_curso o WHERE o.asignatura_id=$1
+        AND NOT EXISTS(SELECT 1 FROM public.periodo_asignatura_registro r WHERE r.periodo_id=o.periodo_id AND r.asignatura_id=o.asignatura_id))`,[old.id],tx);
   }
   const result = saved.get({ plain: true });
   delete result.contenido_pdf;
@@ -406,23 +412,33 @@ export const savePeriod = (body, id) => atomic(async (tx) => {
   return present('periodo_academico', (await row.update(data,{ transaction:tx })).get({ plain:true }));
 });
 const createPeriod = async (data, body, tx) => {
-  const origin = body.copiar_desde ? await periodOf(body.copiar_desde,tx) : null;
-  const record = await models.periodo_academico.create(data,{ transaction:tx });
-  if (origin) {
-    await rows(`WITH ofertas_origen AS (
-      SELECT o.asignatura_id,o.grupo_id FROM public.oferta_curso o
-      JOIN public.asignatura a ON a.id=o.asignatura_id AND a.activa
-      WHERE o.periodo_id=$2
-    ), grupos_nuevos AS (
-      INSERT INTO public.grupo_academico(periodo_id,plan_id,ciclo,seccion,turno)
-      SELECT $1,g.plan_id,g.ciclo,g.seccion,g.turno FROM public.grupo_academico g
-      WHERE EXISTS (SELECT 1 FROM ofertas_origen o WHERE o.grupo_id=g.id)
-      RETURNING id,plan_id,ciclo,seccion
+  const options = ['copiar_asignaturas','copiar_docentes','copiar_fusiones'];
+  for (const field of options) {
+    if (Object.hasOwn(body,field)) valueOf(field,body[field],'bool');
+  }
+  const copying = options.some(field=>body[field]===true);
+  if (copying && !body.copiar_desde) invalid('Selecciona el semestre de origen de los registros.');
+  const origin = copying ? await periodOf(body.copiar_desde,tx) : null;
+  const record = await models.periodo_academico.create({...data,registro_semestral:true},{ transaction:tx });
+  if (body.copiar_asignaturas) await copySemesterCourses(origin.id,record.id,tx);
+  if (body.copiar_docentes) {
+    await rows(`INSERT INTO public.docente_periodo (
+      periodo_id,docente_id,tipo,categoria,condicion,jornada_semanal,situacion,carrera_reporte_id,
+      minimo_lectivo_excepcional,regla_minimo_pendiente,resolucion_situacion_id,observaciones,cargo,
+      responsabilidades,horas_cumplimiento,carrera_referencia_id,referencia_sustento,horas_referencia,
+      codigo_personal,suspendido,ambas_carreras
     )
-      INSERT INTO public.oferta_curso(periodo_id,asignatura_id,grupo_id)
-      SELECT $1,o.asignatura_id,dest.id FROM ofertas_origen o
-      JOIN public.grupo_academico src ON src.id=o.grupo_id
-      JOIN grupos_nuevos dest ON (dest.plan_id,dest.ciclo,dest.seccion)=(src.plan_id,src.ciclo,src.seccion)`,[record.id,origin.id],tx);
+    SELECT $1,docente_id,tipo,categoria,condicion,jornada_semanal,situacion,carrera_reporte_id,
+      minimo_lectivo_excepcional,regla_minimo_pendiente,resolucion_situacion_id,observaciones,cargo,
+      responsabilidades,horas_cumplimiento,carrera_referencia_id,referencia_sustento,horas_referencia,
+      codigo_personal,suspendido,ambas_carreras
+    FROM public.docente_periodo WHERE periodo_id=$2 AND tipo IN ('NOMBRADO','CONTRATADO','JP')`,[record.id,origin.id],tx);
+  }
+  if (body.copiar_fusiones) {
+    await rows(`INSERT INTO public.periodo_fusion_permitida(periodo_id,escuela,combinacion,cursos)
+      SELECT $1,f.escuela,f.combinacion,(SELECT jsonb_agg(curso || jsonb_build_object('id',gen_random_uuid()) ORDER BY orden)
+        FROM jsonb_array_elements(f.cursos) WITH ORDINALITY AS c(curso,orden))
+      FROM public.periodo_fusion_permitida f WHERE f.periodo_id=$2 AND f.activa`,[record.id,origin.id],tx);
   }
   return present('periodo_academico',record.get({ plain:true }));
 };
@@ -467,19 +483,19 @@ export const offerCourses = (periodId, body) => atomic(async (tx) => {
   let ids;
   if (body?.filtradas === true) {
     const q = typeof body.q === 'string' ? body.q.trim().slice(0,100) : '';
-    ids = (await rows(`SELECT a.id FROM public.asignatura a
+    ids = (await rows(`SELECT a.id FROM public.asignatura_semestral a
       JOIN public.plan_estudio p ON p.id=a.plan_id JOIN public.carrera c ON c.id=p.carrera_id
       WHERE a.plan_id=$1 AND a.ciclo=$2 AND a.activa AND ($3::text IS NULL OR c.codigo=$3)
       AND (strpos(lower(a.codigo),lower($4))>0 OR strpos(lower(a.nombre),lower($4))>0)
-      ORDER BY a.id LIMIT 1001`,
-      [target.plan_id,target.ciclo,body.carrera ? valueOf('escuela',body.carrera,['EIIB','CPG']) : null,q],tx)).map(({id}) => id);
+      AND a.periodo_id=$5 ORDER BY a.id LIMIT 1001`,
+      [target.plan_id,target.ciclo,body.carrera ? valueOf('escuela',body.carrera,['EIIB','CPG']) : null,q,period.id],tx)).map(({id}) => id);
   } else {
     if (!Array.isArray(selected)) invalid('Marca los cursos que quieres ofertar.');
     ids = [...new Set(selected.map(idOf))];
   }
   if (!ids.length || ids.length>1000) invalid('Selecciona entre 1 y 1000 cursos compatibles con el grupo.');
-  const compatible = await rows(`SELECT id FROM public.asignatura WHERE id=ANY($1::bigint[])
-    AND plan_id=$2 AND ciclo=$3 AND activa AND COALESCE(horas_computables,0)>0`,[ids,target.plan_id,target.ciclo],tx);
+  const compatible = await rows(`SELECT id FROM public.asignatura_semestral WHERE id=ANY($1::bigint[]) AND periodo_id=$4
+    AND plan_id=$2 AND ciclo=$3 AND activa AND COALESCE(horas_computables,0)>0`,[ids,target.plan_id,target.ciclo,period.id],tx);
   if (compatible.length!==ids.length) invalid('Todos los cursos deben estar activos, tener horas computables y pertenecer al plan y ciclo del grupo.');
   const saved = await rows(`INSERT INTO public.oferta_curso(periodo_id,asignatura_id,grupo_id)
     SELECT $1,id,$2 FROM unnest($3::bigint[]) AS id ON CONFLICT DO NOTHING RETURNING id`,[period.id,group,ids],tx);
@@ -496,6 +512,8 @@ export const courseOfferState = async (period, course, enabled, tx) => {
       'Retira primero las asignaciones del curso antes de quitarlo de la oferta.');
     await rows('DELETE FROM public.oferta_curso WHERE id=ANY($1::bigint[])',[ids],tx);
   } else {
+    await registerSemesterCourse(period,course.id,tx);
+    course=await readSemesterCourse(period,course.id,tx);
     if (existing.length) return;
     if (!course.ciclo) invalid('Indica el ciclo para ofertar la asignatura.');
     const plan=await one(`SELECT p.activo,c.activa,c.codigo FROM public.plan_estudio p JOIN public.carrera c ON c.id=p.carrera_id
@@ -526,10 +544,23 @@ export const saveCourseInTransaction = async (body, id, tx) => {
   const code=valueOf('código',body.codigo,'text').toUpperCase();
   if (code.length>40 || String(body.nombre ?? '').trim().length>240) invalid('El código admite 40 caracteres y el nombre 240.');
   const duplicate=await one('SELECT id FROM public.asignatura WHERE plan_id=$1 AND upper(codigo)=$2',[plan.id,code],tx);
-  if (duplicate && duplicate.id!==old?.id) conflict('Ya existe ese código para la misma escuela y malla.');
-  const course=await saveCatalog('asignaturas',{
-    ...body,codigo:code,plan_id:plan.id,departamento_id:old?.departamento_id,requisito:old?.requisito,activo:old?.activo ?? true,
-  },id,tx);
+  if (!period && duplicate && duplicate.id!==old?.id) conflict('Ya existe ese código para la misma escuela y malla.');
+  const previous=period&&id ? await readSemesterCourse(period.id,id,tx) : null;
+  const origin=previous??old;
+  const fields={...body,codigo:code,plan_id:plan.id,departamento_id:origin?.departamento_id,
+    requisito:origin?.requisito,activo:origin?.activo??true};
+  let course;
+  if (period) {
+    const data=parse(fields,catalogs.asignaturas.fields);
+    const totals=[data.teoria,data.practica,data.laboratorio];
+    data.horas=totals.includes(null)?null:totals.reduce((sum,value)=>sum+value,0)||null;
+    if (!data.ciclo) invalid('Indica el ciclo de la asignatura.');
+    const identity=id??duplicate?.id??(await saveCatalog('asignaturas',fields,null,tx)).id;
+    const occupied=await one(`SELECT id FROM public.asignatura_semestral WHERE periodo_id=$1 AND plan_id=$2
+      AND upper(btrim(codigo))=$3 AND id<>$4`,[period.id,plan.id,code,identity],tx);
+    if(occupied||(!id&&await readSemesterCourse(period.id,identity,tx))) conflict('Ya existe ese código para la misma escuela y malla en el semestre.');
+    course=await writeSemesterCourse(period.id,{id:identity,...data},tx);
+  } else course=await saveCatalog('asignaturas',fields,id,tx);
   if (period && body.ofertada===true) {
     const protectedOffer=await exists('SELECT 1 FROM public.horario_importacion WHERE periodo_id=$1 AND confirmado LIMIT 1',[period.id],tx);
     if (protectedOffer) {
@@ -549,7 +580,7 @@ export const changeCourseOffers = (periodId, body) => atomic(async (tx) => {
   if (!Array.isArray(body?.asignatura_ids) || typeof body.ofertada!=='boolean') invalid('Selecciona las asignaturas de la oferta.');
   const ids=[...new Set(body.asignatura_ids.map(idOf))];
   if (!ids.length || ids.length>1000) invalid('Selecciona entre 1 y 1000 asignaturas.');
-  const courses=await models.asignatura.findAll({where:{id:ids},raw:true,transaction:tx});
+  const courses=await models.asignatura_semestral.findAll({where:{id:ids,periodo_id:period.id},raw:true,transaction:tx});
   if (courses.length!==ids.length) invalid('Hay asignaturas que ya no están disponibles.');
   let omitted=0;
   for (const course of courses) {
@@ -564,4 +595,15 @@ export const activatePeriod = (id) => atomic(async (tx) => {
   await rows('UPDATE public.periodo_academico SET activo=false WHERE activo',[],tx);
   await rows('UPDATE public.periodo_academico SET activo=true WHERE id=$1',[id],tx);
   return periodOf(id,tx);
+});
+
+export const removeSemesterCourse = (periodId,id) => atomic(async tx=>{
+  const period=await periodOf(periodId,tx,true),course=idOf(id);
+  if (await one(`SELECT 1 FROM public.oferta_curso WHERE periodo_id=$1 AND asignatura_id=$2
+    UNION ALL SELECT 1 FROM public.horario_asignatura_importada WHERE periodo_id=$1 AND asignatura_id=$2
+    UNION ALL SELECT 1 FROM public.curso_dirigido WHERE periodo_id=$1 AND asignatura_id=$2
+    UNION ALL SELECT 1 FROM public.periodo_fusion_curso WHERE periodo_id=$1 AND asignatura_id=$2 LIMIT 1`,[period.id,course],tx))
+    conflict('La ficha tiene una oferta, un horario, un dirigido o un vínculo de fusión en este semestre.');
+  const removed=await rows('DELETE FROM public.periodo_asignatura_registro WHERE periodo_id=$1 AND asignatura_id=$2 RETURNING asignatura_id',[period.id,course],tx);
+  if(!removed.length)notFound('La ficha no está registrada en el semestre.');
 });

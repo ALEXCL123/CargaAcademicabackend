@@ -61,7 +61,7 @@ export const loadReport = (periodId) => readSnapshot(async (tx) => {
   const load = await getLoad(period.id,tx);
   const info = await institution(period,tx);
   const included = load.docentes.filter((d) => d.situacion==='SABATICO' || d.asignaciones.length || d.actividades.length || d.cursos_jp?.length);
-  const teachers = reportTeachers(included, (await listFusions(period.id,tx)).filter(fusion => fusion.autorizada));
+  const teachers = reportTeachers(included, (await listFusions(period.id,tx)).filter(fusion => fusion.autorizada && fusion.verificada));
   const missing = teachers.filter((d) => d.filas.length && d.tipo !== 'NOMBRADO' && !d.carrera_reporte);
   return { encabezados:headings, institucion: info, periodo: load.periodo, sin_carrera: missing.map((d) => d.nombre_completo),
     hojas: sheets.map(([nombre,filter]) => ({ nombre, docentes: teachers.filter((teacher) => teacher.filas.length && filter(teacher)) })) };

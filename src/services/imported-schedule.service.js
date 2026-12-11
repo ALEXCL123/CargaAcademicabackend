@@ -3,7 +3,10 @@ import {parseWordSchedule,wordKey} from './word-schedule.parser.js';
 import {externalTeacherCanTeach,getOffers,getTeachingStaff,saveAssignmentForPeriod,validateCompletedContractedLoads} from './load.service.js';
 import {directedAssignmentId,listDirectedCourses} from './directed-courses.service.js';
 import {contractedLoad,contractedLoadIssue} from './contracted-load.js';
+import {registerSemesterCourse} from './semester-course.service.js';
 import {listFusions} from './fusion.service.js';
+import {visibleMatter} from './schedule-fusion.service.js';
+import {matchesPermittedFusion,permittedFusionsForPeriod} from './fusion-equivalences.js';
 import {hasConfirmedRoom,overlaps,roomsMatch,scheduleConflicts} from './imported-schedule.rules.js';
 
 const teacherKey=name=>wordKey(name).replace(/^(?:dr|dra|mg|mag|lic|prof|porf|ing|mtro|mtra)\s+/,'').split(' ').filter((part,index,all)=>index===0||part!==all[index-1]).join(' ');
@@ -24,10 +27,17 @@ const context=async(period,tx)=>({ofertas:await getOffers(period,tx),docentes:aw
   ORDER BY c.codigo,g.ciclo,g.etiqueta`,[period],tx),
  ambientes:await rows('SELECT id,codigo,nombre,activo,carrera_exclusiva_id carrera_id FROM public.ambiente',[],tx)});
 const hasSharedCodes=unit=>Boolean(unit.codigos_compartidos||unit.electivo_compartido);
-const wordCatalog=async(career,tx)=>rows(`SELECT a.id,a.codigo,a.nombre,a.ciclo,a.creditos,a.horas_teoria,a.horas_practica,a.horas_laboratorio,
+const wordCatalog=(period,career,tx)=>rows(`WITH fichas AS (
+  SELECT id,plan_id,codigo,nombre,ciclo,creditos,horas_teoria,horas_practica,horas_laboratorio
+  FROM public.asignatura_semestral WHERE periodo_id=$2 AND activa
+  UNION ALL SELECT a.id,a.plan_id,a.codigo,a.nombre,a.ciclo,a.creditos,a.horas_teoria,a.horas_practica,a.horas_laboratorio
+  FROM public.asignatura a WHERE a.activa AND NOT EXISTS (
+    SELECT 1 FROM public.periodo_asignatura_registro r WHERE r.periodo_id=$2 AND r.asignatura_id=a.id
+  )
+ ) SELECT a.id,a.codigo,a.nombre,a.ciclo,a.creditos,a.horas_teoria,a.horas_practica,a.horas_laboratorio,
   p.codigo malla,p.anio,c.codigo escuela
  FROM public.carrera c LEFT JOIN public.plan_estudio p ON p.carrera_id=c.id
- LEFT JOIN public.asignatura a ON a.plan_id=p.id AND a.activa WHERE c.id=$1`,[career],tx);
+ LEFT JOIN fichas a ON a.plan_id=p.id WHERE c.id=$1`,[career,period],tx);
 const isCpg2019=(catalog,plan)=>plan==='2019'&&catalog[0]?.escuela==='CPG';
 const activeCatalogMatches=(catalog,code,cycle)=>code&&cycle?catalog.filter(row=>
   String(row.codigo??'').trim().toUpperCase()===String(code).trim().toUpperCase()&&Number(row.ciclo)===Number(cycle)):[];
@@ -50,7 +60,7 @@ const matchingRooms=(label,rooms)=>label?rooms.filter(room=>roomsMatch(label,roo
 const updatePhase=(period,phase,tx)=>rows('UPDATE public.periodo_academico SET horario_estado=$2 WHERE id=$1',[idOf(period),phase],tx);
 const phaseForSchedule=async(period,tx)=>{
  const counts=await one(`SELECT count(*)::int imports,count(*) FILTER (WHERE NOT confirmado)::int por_revisar,
-   (SELECT count(*)::int FROM public.horario_materia m WHERE m.periodo_id=$1 AND m.estado='PENDIENTE') pendientes
+   (SELECT count(*)::int FROM public.horario_materia m WHERE m.periodo_id=$1 AND m.estado='PENDIENTE' AND ${visibleMatter('m')}) pendientes
    FROM public.horario_importacion WHERE periodo_id=$1`,[idOf(period)],tx);
  return !counts.imports?'BORRADOR':counts.por_revisar?'REVISION':counts.pendientes?'EN_ASIGNACION':'PENDIENTE';
 };
@@ -67,7 +77,7 @@ const slotWithoutRoom=slot=>!hasConfirmedRoom(slot);
 const roomEditableSlot=slot=>slot.aula_manual||slotWithoutRoom(slot);
 const previewFor=async(record,tx)=>{
  const ctx=await context(record.periodo_id,tx),career=record.original.carrera_id;
- const catalog=await wordCatalog(career,tx);
+ const catalog=await wordCatalog(record.periodo_id,career,tx);
  const existingMatters=await rows(`SELECT m.clave,g.ciclo,g.seccion,ARRAY(
    SELECT ai.codigo FROM public.horario_materia_asignatura x
    JOIN public.horario_asignatura_importada ai ON ai.id=x.asignatura_importada_id WHERE x.materia_id=m.id
@@ -119,21 +129,25 @@ const previewFor=async(record,tx)=>{
  if(!record.confirmado&&unidades.some(unit=>unit.revisar_docente_word))await planWordTeachers(record,unidades,ctx,tx);
   const period=await one('SELECT horario_estado,carga_generada_en FROM public.periodo_academico WHERE id=$1',[record.periodo_id],tx);
  const materias=await rows(`SELECT m.*,d.nombre_completo docente,dp.tipo docente_tipo,gi.etiqueta grupo_etiqueta,gi.seccion grupo_seccion,
-   gi.ciclo grupo_ciclo,gi.carrera_id,c.nombre carrera_nombre,gi.grupo_academico_id,
+   gi.ciclo grupo_ciclo,gi.carrera_id,c.nombre carrera_nombre,gi.grupo_academico_id,f.cursos fusion_programada,
    ARRAY(SELECT oferta_id FROM public.horario_materia_oferta x WHERE x.materia_id=m.id ORDER BY oferta_id) oferta_ids,
-   COALESCE((SELECT json_agg(json_build_object('id',ai.id,'codigo',ai.codigo,'nombre',ai.nombre,'ciclo',ai.ciclo,
-      'asignatura_id',ai.asignatura_id,'creditos',ai.creditos,'teoria',ai.horas_teoria,'practica',ai.horas_practica,
-      'laboratorio',ai.horas_laboratorio) ORDER BY x.orden)
+   COALESCE((SELECT json_agg(json_build_object('id',ai.id,'codigo',COALESCE(r.codigo,ai.codigo),'nombre',COALESCE(r.nombre,ai.nombre),'ciclo',COALESCE(r.ciclo,ai.ciclo),
+      'asignatura_id',ai.asignatura_id,'creditos',CASE WHEN r.id IS NULL THEN ai.creditos ELSE r.creditos END,
+      'teoria',CASE WHEN r.id IS NULL THEN ai.horas_teoria ELSE r.horas_teoria END,
+      'practica',CASE WHEN r.id IS NULL THEN ai.horas_practica ELSE r.horas_practica END,
+      'laboratorio',CASE WHEN r.id IS NULL THEN ai.horas_laboratorio ELSE r.horas_laboratorio END) ORDER BY x.orden)
     FROM public.horario_materia_asignatura x JOIN public.horario_asignatura_importada ai ON ai.id=x.asignatura_importada_id
+    LEFT JOIN public.asignatura_semestral r ON r.id=ai.asignatura_id AND r.periodo_id=m.periodo_id
     WHERE x.materia_id=m.id),'[]'::json) asignaturas
   FROM public.horario_materia m LEFT JOIN public.docente d ON d.id=m.docente_id
   LEFT JOIN public.docente_periodo dp ON dp.periodo_id=m.periodo_id AND dp.docente_id=m.docente_id
   LEFT JOIN public.horario_grupo_importado gi ON gi.id=m.grupo_importado_id
   LEFT JOIN public.carrera c ON c.id=gi.carrera_id
-  WHERE m.importacion_id=$1 ORDER BY m.id`,[record.id],tx);
+  LEFT JOIN public.horario_fusion f ON f.materia_principal_id=m.id
+  WHERE m.importacion_id=$1 AND ${visibleMatter('m')} ORDER BY m.id`,[record.id],tx);
  const sesiones=await rows(`SELECT s.*,EXTRACT(EPOCH FROM hora_inicio)::float8/3600 inicio,EXTRACT(EPOCH FROM hora_fin)::float8/3600 fin,
    COALESCE(a.codigo,s.aula_referencia,'') aula,s.aula_referencia
-  FROM public.sesion_horario s JOIN public.horario_materia m ON m.id=s.materia_importada_id LEFT JOIN public.ambiente a ON a.id=s.ambiente_id WHERE m.importacion_id=$1 ORDER BY s.dia,s.hora_inicio`,[record.id],tx);
+  FROM public.sesion_horario s JOIN public.horario_materia m ON m.id=s.materia_importada_id LEFT JOIN public.ambiente a ON a.id=s.ambiente_id WHERE m.importacion_id=$1 AND ${visibleMatter('m')} ORDER BY s.dia,s.hora_inicio`,[record.id],tx);
  const {documento:_document,original:_original,resoluciones:_resolutions,...publicRecord}=record;
  const byCourse=new Map((parsedOptions?.unidades??[]).flatMap(unit=>{
   const entries=unit.docente_desde_ficha?[{codigo:unit.codigo,docente:unit.docente_original}]:unit.asignaturas_posibles??[];
@@ -170,7 +184,7 @@ export const listImports=period=>rows(`SELECT h.id,h.nombre_archivo,h.confirmado
  LEFT JOIN public.carrera c ON c.id=NULLIF(h.original->>'carrera_id','')::bigint
  WHERE h.periodo_id=$1 ORDER BY h.id`,[idOf(period)]);
 export const readImport=(period,id)=>atomic(async tx=>previewFor(await recordOf(period,id,tx),tx));
-const removeImportRows=async(period,record,tx)=>{
+export const removeImportRows=async(period,record,tx)=>{
  await rows("SELECT set_config('app.delete_word_import_id',$1,true)",[String(record.id)],tx);
  const state=await one('SELECT horario_estado FROM public.periodo_academico WHERE id=$1 FOR UPDATE',[idOf(period)],tx);
  const generatedAssignments=await rows(`SELECT DISTINCT a.id FROM public.asignacion_carga a
@@ -319,6 +333,8 @@ const importedSubject=async({record,career,code,name,cycle,malla,offer,source,ca
   [record.periodo_id,career,cycle,malla,normalizedCode,normalizedName,Boolean(sharedCodes)],tx);
  const candidates=sharedCodes?activeCatalogMatches(catalog,normalizedCode,cycle):null;
  const match=candidates?candidates.length===1?candidates[0]:null:catalogSubject(catalog,normalizedCode,cycle,malla);
+ const reference=offer?.asignatura_id&&!isCpg2019(catalog,malla)?offer.asignatura_id:match?.id;
+ if(reference)await registerSemesterCourse(record.periodo_id,reference,tx);
  if(subject){
   if(!sharedCodes&&wordKey(subject.nombre)!==wordKey(normalizedName))conflict(`${normalizedCode||normalizedName} ya existe en este semestre con otro nombre. Revisa la diferencia antes de volver a importar.`);
   if((sharedCodes||isCpg2019(catalog,malla))&&subject.asignatura_id!==(match?.id??null))
@@ -327,7 +343,7 @@ const importedSubject=async({record,career,code,name,cycle,malla,offer,source,ca
   return subject;
  }
  const catalogRow=!isCpg2019(catalog,malla)&&offer?.asignatura_id?await one(`SELECT a.id,a.creditos,a.horas_teoria,a.horas_practica,a.horas_laboratorio
-  FROM public.asignatura a WHERE a.id=$1`,[offer.asignatura_id],tx)
+  FROM public.asignatura_semestral a WHERE a.id=$1 AND a.periodo_id=$2`,[offer.asignatura_id,record.periodo_id],tx)
   :match;
  return putRow('horario_asignatura_importada',{periodo_id:record.periodo_id,importacion_id:record.id,
   carrera_id:career,asignatura_id:catalogRow?.id??null,codigo:normalizedCode,nombre:normalizedName,ciclo:cycle,
@@ -348,7 +364,7 @@ export const repairSharedWordCourses=(importId,{apply=false}={})=>atomic(async t
  if(!record)notFound();
  const parsed=await parseWordSchedule(record.documento);
  if(parsed.sha256!==record.sha256)conflict('El documento archivado no coincide con la huella de la importación.');
- const career=record.original.carrera_id,catalog=await wordCatalog(career,tx);
+ const career=record.original.carrera_id,catalog=await wordCatalog(record.periodo_id,career,tx);
  const changes=[],unidades=[...record.original.unidades];
  for(const source of parsed.unidades.filter(unit=>unit.codigos_compartidos)){
   const matching=unidades.filter(unit=>sharedSourceMatches(unit,source));
@@ -408,8 +424,10 @@ export const repairSharedWordCourses=(importId,{apply=false}={})=>atomic(async t
 });
 
 export const confirmImport=(period,id)=>atomic(async tx=>{
- await writableImportPeriod(period,tx);const record=await recordOf(period,id,tx);if(record.confirmado)return previewFor(record,tx);
- const preview=await previewFor(record,tx),prepared=new Map(),catalog=await wordCatalog(record.original.carrera_id,tx);
+ const term=await writableImportPeriod(period,tx);const record=await recordOf(period,id,tx);if(record.confirmado)return previewFor(record,tx);
+ const preview=await previewFor(record,tx),prepared=new Map(),catalog=await wordCatalog(period,record.original.carrera_id,tx);
+ const combinations=await permittedFusionsForPeriod(term,tx);
+ const activeFusions=await rows('SELECT grupo,cursos FROM public.horario_fusion WHERE periodo_id=$1 AND carrera_id=$2',[period,record.original.carrera_id],tx);
   for(const unit of preview.unidades){
    if(unit.tipo==='REFERENCIA_AULA')continue;
    if(unit.posible_duplicado)
@@ -424,6 +442,9 @@ export const confirmImport=(period,id)=>atomic(async tx=>{
    if(offers.length!==offerIds.length)invalid('La referencia opcional al catálogo no existe en este semestre.');
    if(offers.some(o=>o.carrera_id!==record.original.carrera_id))invalid('La referencia al catálogo debe pertenecer a la carrera importada.');
    const codes=unit.codigos?.length?unit.codigos:[unit.codigo].filter(Boolean);
+   const occupied=activeFusions.find(fusion=>sectionKey(fusion.grupo)===sectionKey(section)&&
+    fusion.cursos.some(course=>codes.some(code=>String(code).trim().toUpperCase()===course.codigo)));
+   if(occupied)conflict(unit.codigo+': el curso y grupo ya pertenecen a una fusión de este semestre.');
    if(offers.some(o=>cycle&&Number(o.ciclo)!==cycle))invalid(unit.codigo+': el ciclo de la referencia del catálogo no coincide con el Word.');
    if(offers.some(o=>section&&sectionKey(o.seccion)!==sectionKey(section)))invalid(unit.codigo+': el grupo de la referencia del catálogo no coincide con el Word.');
    if(offers.some(o=>isCpg2019(catalog,unit.malla)?catalogSubject(catalog,o.codigo,cycle,unit.malla)?.id!==o.asignatura_id:
@@ -445,9 +466,15 @@ export const confirmImport=(period,id)=>atomic(async tx=>{
   if(unit.tipo==='TUTORIA'&&teacher)invalid('La tutoría no lleva docente.');
    const modalidad=hasSharedCodes(unit)?'REGULAR':s.modalidad??(codes.length>1?'FUSION':'REGULAR');
   if(!['REGULAR','FUSION','DIRIGIDO'].includes(modalidad))invalid('Modalidad inválida.');
-   if(modalidad==='FUSION'&&s.fusion_id){
-    const fusion=await one('SELECT id FROM public.fusion WHERE id=$1 AND periodo_id=$2 AND habilitada',[idOf(s.fusion_id),period],tx);
-    if(!fusion)invalid('La fusión seleccionada no está habilitada en este semestre.');
+   if(!hasSharedCodes(unit)&&codes.length>1&&modalidad!=='FUSION')
+    invalid(unit.codigo+': revisa los códigos distintos del bloque antes de confirmar.');
+   if(modalidad==='FUSION'&&!matchesPermittedFusion(codes.map(codigo=>({codigo,carrera:catalog[0]?.escuela})),combinations))
+    invalid(unit.codigo+': la combinación no figura en el cuadro de equivalencias de esta escuela.');
+   if(s.fusion_id&&!hasSharedCodes(unit)){
+    const fusion=preview.fusiones.find(item=>item.id===idOf(s.fusion_id)&&item.habilitada);
+    if(modalidad!=='FUSION'||!fusion||fusion.cursos.length!==codes.length||!fusion.cursos.every(course=>
+     course.carrera===catalog[0]?.escuela&&codes.includes(course.codigo)))
+     invalid('La fusión seleccionada no corresponde a los códigos importados.');
    }
    const items=unit.tipo==='TUTORIA'?[]:(unit.asignaturas?.length?unit.asignaturas:codes.length?codes.map(code=>({codigo:code,nombre:code===unit.codigo?unit.nombre:''})):[{codigo:'',nombre:unit.nombre}]);
    const linkedSubjects=[];
@@ -501,14 +528,14 @@ export const confirmImport=(period,id)=>atomic(async tx=>{
  return previewFor({...record,confirmado:true},tx);
 });
 
-const materiaOf=async(period,id,tx)=>await one('SELECT * FROM public.horario_materia WHERE id=$1 AND periodo_id=$2',[idOf(id),idOf(period)],tx)??notFound();
+const materiaOf=async(period,id,tx)=>await one(`SELECT m.* FROM public.horario_materia m WHERE id=$1 AND periodo_id=$2 AND ${visibleMatter('m')}`,[idOf(id),idOf(period)],tx)??notFound();
 const scheduleSlots=(period,tx)=>rows(`SELECT s.id,s.periodo_id,s.materia_importada_id,s.docente_id,s.ambiente_id,s.aula_manual,s.dia,
   EXTRACT(EPOCH FROM s.hora_inicio)::float8/3600 inicio,EXTRACT(EPOCH FROM s.hora_fin)::float8/3600 fin,
   COALESCE(NULLIF(m.origen->>'codigo',''),(SELECT string_agg(ai.codigo,' / ' ORDER BY x.orden)
     FROM public.horario_materia_asignatura x JOIN public.horario_asignatura_importada ai ON ai.id=x.asignatura_importada_id
     WHERE x.materia_id=m.id),(SELECT string_agg(a.codigo,' / ' ORDER BY a.codigo)
     FROM public.asignacion_oferta x JOIN public.oferta_curso o ON o.id=x.oferta_id
-    JOIN public.asignatura a ON a.id=o.asignatura_id WHERE x.asignacion_id=ac.id),m.origen->>'nombre','Sesión') codigo,
+    JOIN public.asignatura_semestral a ON a.id=o.asignatura_id AND a.periodo_id=o.periodo_id WHERE x.asignacion_id=ac.id),m.origen->>'nombre','Sesión') codigo,
   COALESCE(d.nombre_completo,'') docente_nombre,COALESCE(r.codigo,'') aula_nombre,s.aula_referencia,
   COALESCE(m.tipo,s.tipo) materia_tipo,m.origen->>'nombre' materia_nombre,gi.carrera_id,c.nombre carrera_nombre,
   (aut.sesion_id IS NOT NULL) aula_autorizada,
@@ -530,7 +557,7 @@ const scheduleSlots=(period,tx)=>rows(`SELECT s.id,s.periodo_id,s.materia_import
  LEFT JOIN public.asignacion_carga ac ON ac.id=s.asignacion_id
  LEFT JOIN public.docente d ON d.id=COALESCE(s.docente_id,ac.docente_id)
  LEFT JOIN public.ambiente r ON r.id=s.ambiente_id
- WHERE s.periodo_id=$1 ORDER BY s.dia,s.hora_inicio,s.id`,[idOf(period)],tx);
+ WHERE s.periodo_id=$1 AND ${visibleMatter('m')} ORDER BY s.dia,s.hora_inicio,s.id`,[idOf(period)],tx);
 // Prior catalog assignments count once, even when a Word matter already represents them.
 const priorContractedHours=async(period,tx)=>{
  const prior=await rows(`SELECT a.docente_id,SUM(a.horas_semanales)::float8 horas
@@ -546,7 +573,7 @@ const priorContractedHours=async(period,tx)=>{
 const otherContractedHours=async(period,tx,directed)=>{
  const prior=await priorContractedHours(period,tx);
  const matters=await rows(`SELECT docente_id,SUM(horas_academicas)::float8 horas
-  FROM public.horario_materia WHERE periodo_id=$1 AND tipo='CLASE' AND docente_id IS NOT NULL
+  FROM public.horario_materia m WHERE periodo_id=$1 AND tipo='CLASE' AND docente_id IS NOT NULL AND ${visibleMatter('m')}
   GROUP BY docente_id`,[idOf(period)],tx);
  for(const item of [...matters,...(directed??await listDirectedCourses(period,tx))])
   prior.set(item.docente_id,(prior.get(item.docente_id)??0)+Number(item.horas));
@@ -817,7 +844,7 @@ export const reviewImportedSchedule=async(period,tx,{actualizarVinculos=false}={
  const imports=await rows('SELECT id,confirmado FROM public.horario_importacion WHERE periodo_id=$1',[idOf(period)],tx);
  const phase=await one('SELECT horario_estado,carga_generada_en FROM public.periodo_academico WHERE id=$1',[idOf(period)],tx);
  const materias=await rows(`SELECT m.*,d.nombre_completo docente,COALESCE(sum(EXTRACT(epoch FROM(s.hora_fin-s.hora_inicio))/3600),0)::float8 horas
-  FROM public.horario_materia m LEFT JOIN public.sesion_horario s ON s.materia_importada_id=m.id LEFT JOIN public.docente d ON d.id=m.docente_id WHERE m.periodo_id=$1 GROUP BY m.id,d.nombre_completo ORDER BY m.id`,[period],tx);
+  FROM public.horario_materia m LEFT JOIN public.sesion_horario s ON s.materia_importada_id=m.id LEFT JOIN public.docente d ON d.id=m.docente_id WHERE m.periodo_id=$1 AND ${visibleMatter('m')} GROUP BY m.id,d.nombre_completo ORDER BY m.id`,[period],tx);
  const conflictos=[];
  const catalogChecks=await rows(`WITH imported AS (
   SELECT DISTINCT a.id,a.codigo,a.nombre,a.ciclo,a.carrera_id,a.asignatura_id,
@@ -826,14 +853,14 @@ export const reviewImportedSchedule=async(period,tx,{actualizarVinculos=false}={
   FROM public.horario_materia m JOIN public.horario_materia_asignatura x ON x.materia_id=m.id
   JOIN public.horario_asignatura_importada a ON a.id=x.asignatura_importada_id
   JOIN public.carrera c ON c.id=a.carrera_id
-  LEFT JOIN public.asignatura k ON k.id=a.asignatura_id AND k.activa
-  WHERE m.periodo_id=$1 AND m.tipo='CLASE' AND (k.id IS NULL OR m.origen->>'codigos_compartidos'='true' OR m.origen->>'electivo_compartido'='true')
+  LEFT JOIN public.asignatura_semestral k ON k.id=a.asignatura_id AND k.periodo_id=m.periodo_id AND k.activa
+  WHERE m.periodo_id=$1 AND m.tipo='CLASE' AND ${visibleMatter('m')} AND (k.id IS NULL OR m.origen->>'codigos_compartidos'='true' OR m.origen->>'electivo_compartido'='true')
  )
  SELECT i.*,matches.total,matches.candidato_id FROM imported i
  CROSS JOIN LATERAL (
   SELECT count(*)::int total,min(a.id) candidato_id
-  FROM public.asignatura a JOIN public.plan_estudio p ON p.id=a.plan_id
-  WHERE (i.asignatura_id IS NULL OR i.codigos_compartidos) AND NULLIF(btrim(i.codigo),'') IS NOT NULL
+  FROM public.asignatura_semestral a JOIN public.plan_estudio p ON p.id=a.plan_id
+  WHERE a.periodo_id=$1 AND (i.asignatura_id IS NULL OR i.codigos_compartidos) AND NULLIF(btrim(i.codigo),'') IS NOT NULL
    AND a.activa AND upper(btrim(a.codigo))=upper(btrim(i.codigo))
    AND a.ciclo=i.ciclo AND p.carrera_id=i.carrera_id
  ) matches ORDER BY i.ciclo,i.codigo,i.nombre`,[period],tx);
@@ -913,13 +940,13 @@ export const generateImportedLoad=period=>atomic(async tx=>{
  if(state.horario_estado!=='FINALIZADO')conflict('Primero finaliza el horario.');
  const review=await reviewImportedSchedule(period,tx);if(review.pendientes||review.conflictos.length)conflict('El horario requiere revisión.');
  const generated=(await listDirectedCourses(period,tx)).map(item=>directedAssignmentId(item.id));
- for(const m of (await rows("SELECT * FROM public.horario_materia WHERE periodo_id=$1 AND tipo='CLASE' ORDER BY id",[period],tx))){
+ for(const m of (await rows(`SELECT m.* FROM public.horario_materia m WHERE periodo_id=$1 AND tipo='CLASE' AND ${visibleMatter('m')} ORDER BY id`,[period],tx))){
   const offers=await rows('SELECT oferta_id FROM public.horario_materia_oferta WHERE materia_id=$1 ORDER BY oferta_id',[m.id],tx),ids=offers.map(o=>o.oferta_id);
   const profile=await one('SELECT id,tipo FROM public.docente_periodo WHERE periodo_id=$1 AND docente_id=$2',[period,m.docente_id],tx);
   if(!profile)invalid('Falta la ficha semestral de un docente del horario.');
   const sharedCodes=hasSharedCodes(m.origen);
   const sharedHours=m.modalidad==='FUSION'&&m.fusion_id&&(!sharedCodes||ids.length)
-   ?(await one('SELECT horas_compartidas FROM public.fusion WHERE id=$1 AND periodo_id=$2',[m.fusion_id,period],tx))?.horas_compartidas
+   ?(await one("SELECT (detalle_legacy->>'horas_compartidas')::int horas_compartidas FROM public.horario_fusion WHERE fusion_legacy_id=$1 AND periodo_id=$2",[m.fusion_id,period],tx))?.horas_compartidas
    :null;
   if(!ids.length){
    const wordHours=Number(m.horas_academicas);
@@ -942,7 +969,7 @@ export const generateImportedLoad=period=>atomic(async tx=>{
     WHERE a.periodo_id=$2 AND a.rol='DOCENTE' AND x.oferta_id=ANY($1::bigint[])`,[ids,period],tx);
    const expectedHours=m.modalidad==='FUSION'
     ?Number(sharedHours)
-    :m.modalidad==='DIRIGIDO'?Number(m.origen.horas_dirigido):Number((await one('SELECT a.horas_computables FROM public.oferta_curso o JOIN public.asignatura a ON a.id=o.asignatura_id WHERE o.id=$1',[ids[0]],tx))?.horas_computables);
+    :m.modalidad==='DIRIGIDO'?Number(m.origen.horas_dirigido):Number((await one('SELECT a.horas_computables FROM public.oferta_curso o JOIN public.asignatura_semestral a ON a.id=o.asignatura_id AND a.periodo_id=o.periodo_id WHERE o.id=$1',[ids[0]],tx))?.horas_computables);
   let assignment;
   if(existing.length){
    const assignedOffers=existing.length===1?await rows('SELECT oferta_id FROM public.asignacion_oferta WHERE asignacion_id=$1 ORDER BY oferta_id',[existing[0].id],tx):[];

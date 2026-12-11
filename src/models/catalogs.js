@@ -14,24 +14,27 @@ const model = (name, fields, { tableName = name, defaultScope } = {}) => db.defi
 }, { tableName, defaultScope });
 const active = field(b, 'activa');
 
+const courseFields = {
+  plan_id: fk, departamento_id: fk, codigo: t, nombre: t, ciclo: i, creditos: num,
+  teoria: field(i, 'horas_teoria'), practica: field(i, 'horas_practica'), laboratorio: field(i, 'horas_laboratorio'),
+  horas: field(i, 'horas_computables'), requisito: field(t, 'requisito_texto'), activo: active,
+};
+
 export const models = {
   configuracion: model('configuracion', {
     id: { type: DataTypes.SMALLINT, primaryKey: true }, universidad: t, facultad: t, departamento: t,
   }),
   periodo_academico: model('periodo_academico', {
     anio: i, semestre: field(i, 'numero'), inicio: field(date, 'fecha_inicio'), fin: field(date, 'fecha_fin'),
-    estado: t, activo: b, carga_completa: b, encabezado: { type: DataTypes.JSONB },
+    estado: t, activo: b, carga_completa: b, registro_semestral: b, encabezado: { type: DataTypes.JSONB },
   }),
   departamento_academico: model('departamento_academico', { nombre: t, activo: b }),
   carrera: model('carrera', { codigo: t, nombre: t, activo: active }),
   plan_estudio: model('plan_estudio', {
     carrera_id: fk, codigo: t, nombre: t, anio: i, documento_id: field(fk, 'resolucion_id'), activo: b,
   }),
-  asignatura: model('asignatura', {
-    plan_id: fk, departamento_id: fk, codigo: t, nombre: t, ciclo: i, creditos: num,
-    teoria: field(i, 'horas_teoria'), practica: field(i, 'horas_practica'), laboratorio: field(i, 'horas_laboratorio'),
-    horas: field(i, 'horas_computables'), requisito: field(t, 'requisito_texto'), activo: active,
-  }),
+  asignatura: model('asignatura', courseFields),
+  asignatura_semestral: model('asignatura_semestral', { ...courseFields, periodo_id:fk }),
   docente: model('docente', {
     identificacion: field(t, 'documento_identidad'), nombre_completo: t, nombres: t, apellidos: t, departamento_id: fk, activo: b,
   }),

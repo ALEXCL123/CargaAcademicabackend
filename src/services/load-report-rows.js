@@ -16,13 +16,22 @@ const courseRows = (assignment, participation = false) => {
     ? assignment.horas_fusion ?? assignment.horas_semanales ?? assignment.horas
     : assignment.horas_semanales ?? assignment.horas ?? reportOffers[0]?.horas);
   if (!reportOffers.length) return [{ id, fusion_id, key:id+'-sin-oferta', nombre:'Asignación sin oferta', horas:hours }];
-  return reportOffers.map((offer,index) => ({
+  const rows = reportOffers.map((offer,index) => ({
     id, fusion_id, modalidad, asignatura_id:offer.asignatura_id, seccion:sectionKey(offer.seccion),
     key:id+'-'+(offer.id ?? index), codigo:offer.codigo,
     grupo:modalidad==='DIRIGIDO' ? 'DIRIGIDO' : cycles[Number(offer.ciclo)] || null,
     nombre:offer.nombre, creditos:numeric(offer.creditos), teoria:numeric(offer.teoria), practica:numeric(offer.practica),
     laboratorio:numeric(offer.laboratorio), horas:hours, escuela:offer.carrera_nombre || offer.carrera,
   }));
+  const base = assignment.fusion_programada?.find(course=>course.principal);
+  if (base && rows.length) {
+    for (const course of assignment.fusion_programada.filter(course=>!course.principal)) {
+      rows.push({id,key:id+'-fusion-'+course.codigo,codigo:course.codigo,nombre:course.nombre,
+        grupo:'FUSIÓN '+base.codigo,horas:null,creditos:null,escuela:rows[0].escuela,
+        fusion_informativa:true,contabiliza:false});
+    }
+  }
+  return rows;
 };
 
 const teacherRows = (teacher) => {
@@ -55,6 +64,7 @@ export const reportTeachers = (teachers, authorizedFusions) => {
       row.practica ??= numeric(base.practica);
       row.laboratorio ??= numeric(base.laboratorio);
       const partners = fusion.cursos.filter(course => course.id!==base.id);
+      if (reports.some(teacher=>teacher.filas.some(line=>line.id===row.id && line.fusion_informativa))) continue;
       if (!linkedRows.has(row)) linkedRows.set(row,new Map());
       for (const partner of partners) {
         linkedRows.get(row).set(String(partner.id), {
