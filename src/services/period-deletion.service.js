@@ -15,7 +15,7 @@ const relatedCounts = {
   combinaciones_permitidas:['periodo_fusion_permitida'],
   ofertas:['oferta_curso'],
   grupos:['grupo_academico','horario_grupo_importado'],
-  fusiones:['horario_fusion'],
+  fusiones:['horario_fusion','fusion'],
   documentos:['documento_horario'],
   revision:['revision_nota','revision_requisito'],
   cruces_autorizados:['horario_cruce_aula_autorizado'],
@@ -63,8 +63,14 @@ export const deletePeriod = (id,confirmation) => atomic(async tx=>{
   for(const record of await rows('SELECT id FROM public.horario_importacion WHERE periodo_id=$1 ORDER BY id',[periodId],tx)){
     await removeImportRows(periodId,record,tx);
   }
+  const documents=await rows('SELECT DISTINCT documento_id FROM public.documento_horario WHERE periodo_id=$1',[periodId],tx);
   for(const table of remainingPeriodTables){
     await rows(`DELETE FROM public.${table} WHERE periodo_id=$1`,[periodId],tx);
   }
-  await rows('DELETE FROM public.periodo_academico WHERE id=$1',[periodId],tx);
+  if(documents.length)await rows(`DELETE FROM public.documento d WHERE d.id=ANY($1::bigint[])
+    AND NOT EXISTS (SELECT 1 FROM public.documento_horario h WHERE h.documento_id=d.id)
+    AND NOT EXISTS (SELECT 1 FROM public.plan_estudio p WHERE p.resolucion_id=d.id)
+    AND NOT EXISTS (SELECT 1 FROM public.fusion f WHERE f.resolucion_id=d.id)`,[documents.map(row=>row.documento_id)],tx);
+  const removed=await one('DELETE FROM public.periodo_academico WHERE id=$1 RETURNING id',[periodId],tx);
+  if(!removed)notFound('El semestre no existe.');
 });

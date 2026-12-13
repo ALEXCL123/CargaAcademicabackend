@@ -2,6 +2,16 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {hasConfirmedRoom,roomsMatch,overlaps,scheduleConflicts} from '../src/services/imported-schedule.rules.js';
 
+test('PPP no genera cruces de docente, grupo ni aula en ninguna dirección',()=>{
+ const regular={id:'1',dia:1,inicio:7,fin:9,materia_tipo:'CLASE',materia_nombre:'Curso regular',docentes:['9'],grupos:['4'],ambiente_id:'3'};
+ for(const materia_nombre of ['P.P.P. Docente', 'Práctica preprofesional', 'Prácticas pre-profesionales']){
+  const ppp={...regular,id:'2',materia_nombre};
+  assert.deepEqual(scheduleConflicts([regular,ppp]),[]);
+  assert.deepEqual(scheduleConflicts([ppp,regular]),[]);
+ }
+ assert.deepEqual(scheduleConflicts([regular,{...regular,id:'2'}])[0].recursos.map(({tipo})=>tipo),['DOCENTE','GRUPO','AULA']);
+});
+
 test('detecta el mismo ambiente por código o número y mantiene aulas diferentes',()=>{
  assert.equal(roomsMatch('Aula 301','301'),true);
  assert.equal(roomsMatch('A-301','Ambiente 301'),true);

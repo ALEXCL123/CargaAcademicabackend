@@ -25,10 +25,16 @@ export const hasConfirmedRoom=slot=>slot.ambiente_id!=null||Boolean(roomLabel(sl
 export const overlaps=(left,right)=>left.dia===right.dia&&hours(left.inicio??left.hora_inicio)<hours(right.fin??right.hora_fin)
   &&hours(left.fin??left.hora_fin)>hours(right.inicio??right.hora_inicio);
 
-export const scheduleConflicts=sessions=>{
+export const isPracticeBlock=slot=>slot.materia_tipo==='CLASE'&&
+  /\b(?:p\s*p\s*p|practicas?\s+pre\s*profesional(?:es)?)\b/u.test(String(slot.materia_nombre??'')
+    .normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' '));
+
+export const scheduleConflicts=(sessions,matterId)=>{
+  const regular=sessions.filter(slot=>!isPracticeBlock(slot));
   const conflicts=[];
-  for(let i=0;i<sessions.length;i++)for(let j=i+1;j<sessions.length;j++){
-    const a=sessions[i],b=sessions[j];
+  for(let i=0;i<regular.length;i++)for(let j=i+1;j<regular.length;j++){
+    const a=regular[i],b=regular[j];
+    if(matterId!=null&&a.materia_importada_id!==matterId&&b.materia_importada_id!==matterId)continue;
     if(String(a.id)===String(b.id)||!overlaps(a,b))continue;
     const resources=[];
     const teachers=asSet(a.docentes??(a.docente_id?[a.docente_id]:[]));

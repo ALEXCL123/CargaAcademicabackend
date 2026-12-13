@@ -1,4 +1,7 @@
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
+import { visibleMatter } from './schedule-fusion.service.js';
+import { parseWordSchedule } from './word-schedule.parser.js';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import db from '../config/db.js';
 import { conflict, idOf, invalid, notFound, one, periodOf, rows } from './database.js';
@@ -248,6 +251,247 @@ const addSchedulePages = async (pdf,report) => {
       }
     }
   }
+};
+
+const finalSchedule = (periodId, careerId) => readSnapshot(async tx => {
+  const period = await periodOf(periodId, tx);
+  const career = await one('SELECT id,codigo,nombre FROM public.carrera WHERE id=$1', [idOf(careerId)], tx);
+  if (!career) notFound('No se encontró la carrera.');
+  const imported = await one(`SELECT count(*)::int total, bool_and(confirmado) confirmado
+    FROM public.horario_importacion WHERE periodo_id=$1 AND original->>'carrera_id'=$2`, [period.id, career.id], tx);
+  if (period.horario_estado !== 'FINALIZADO' || !imported.total || !imported.confirmado)
+    conflict('Finaliza el horario de esta carrera antes de exportarlo.');
+  const sessions = await rows(`SELECT g.ciclo,g.etiqueta,m.origen->>'grupo_fuente' grupo_fuente,
+      s.dia,to_char(s.hora_inicio,'HH24:MI') inicio,to_char(s.hora_fin,'HH24:MI') fin,
+      m.tipo,m.importacion_id,m.origen->>'nombre' nombre,COALESCE(m.origen->'bloques','[]'::jsonb) bloques,
+      COALESCE(d.nombre_completo,m.origen->>'docente_original','') docente,
+      COALESCE(s.aula_referencia,a.codigo,'') aula,
+      COALESCE(f.cursos, (
+        SELECT jsonb_agg(jsonb_build_object('codigo',ai.codigo,'nombre',ai.nombre) ORDER BY x.orden)
+        FROM public.horario_materia_asignatura x
+        JOIN public.horario_asignatura_importada ai ON ai.id=x.asignatura_importada_id
+        WHERE x.materia_id=m.id
+      ),'[]'::jsonb) cursos, f.id IS NOT NULL fusion
+    FROM public.sesion_horario s
+    JOIN public.horario_materia m ON m.id=s.materia_importada_id AND m.periodo_id=s.periodo_id
+    JOIN public.horario_grupo_importado g ON g.id=m.grupo_importado_id
+    LEFT JOIN public.horario_fusion f ON f.materia_principal_id=m.id AND f.periodo_id=m.periodo_id
+    LEFT JOIN public.docente d ON d.id=COALESCE(s.docente_id,m.docente_id)
+    LEFT JOIN public.ambiente a ON a.id=s.ambiente_id
+    WHERE s.periodo_id=$1 AND g.carrera_id=$2 AND ${visibleMatter('m')}
+    ORDER BY g.ciclo NULLS LAST,s.dia,s.hora_inicio,g.etiqueta,s.id`, [period.id, career.id], tx);
+  if (!sessions.length) conflict('La carrera no tiene bloques finalizados para exportar.');
+  const info = await institution(period, tx);
+  const semester = `${period.anio}-${period.semestre === 1 ? 'I' : 'II'}`;
+  const headings = [info?.universidad,info?.facultad,info?.departamento,'Horario semanal · '+semester,career.nombre].filter(Boolean);
+  const archives = await rows(`SELECT id,documento FROM public.horario_importacion
+    WHERE periodo_id=$1 AND original->>'carrera_id'=$2 AND COALESCE(original->>'version_lectura','')<>'4'`,
+  [period.id,career.id],tx);
+  const recovered = new Map();
+  for(const archive of archives){
+    const parsed=await parseWordSchedule(archive.documento);
+    recovered.set(archive.id,new Map(parsed.unidades.flatMap(unit=>unit.bloques.map(block=>
+      [[block.tabla,block.fila,block.columna].join('|'),block.formato_word]))));
+  }
+  const cycles = [...Map.groupBy(sessions, s => s.ciclo)].map(([cycle, slots]) => ({
+    title: cycle ? `Ciclo ${['','I','II','III','IV','V','VI','VII','VIII','IX','X'][cycle]}` : 'Ciclo sin indicar',
+    blocks: slots.map(s => {
+      const matching=s.bloques.filter(b=>b.dia===s.dia&&b.inicio!=null&&b.fin!=null&&hour(b.inicio)===s.inicio&&hour(b.fin)===s.fin);
+      const source=matching.find(b=>b.aula_original===s.aula)??matching[0];
+      const format=source?.formato_word??(source&&recovered.get(s.importacion_id)?.get([source.tabla,source.fila,source.columna].join('|')));
+      const title=s.tipo==='TUTORIA'?'Tutoría':s.cursos.length
+        ? s.cursos.map(course=>[course.codigo,course.nombre].filter(Boolean).join(' · ')).join(s.fusion?'\n':' / ')
+        : s.nombre;
+      return {day:s.dia,start:minutesOf(s.inicio),end:minutesOf(s.fin),format,
+        text:[title,s.fusion&&'Fusionado',`${s.inicio}–${s.fin}`,s.grupo_fuente||s.etiqueta,s.docente,s.aula].filter(Boolean).join('\n')};
+    }),
+  }));
+  return { headings, cycles, name:`horario-${career.codigo}-${semester}` };
+});
+
+const minutesOf = value => {
+  const [h,m]=value.split(':').map(Number);
+  return h*60+m;
+};
+const inkFor = fill => {
+  const channels=fill.match(/../g).map(value=>parseInt(value,16)/255)
+    .map(value=>value<=.04045?value/12.92:((value+.055)/1.055)**2.4);
+  return .2126*channels[0]+.7152*channels[1]+.0722*channels[2]<.179?'FFFFFF':'172940';
+};
+const widthsOf = cells => cells.reduce((sum,value)=>sum+value,0);
+const scheduleGrid = ({title,blocks},font) => {
+  const start=Math.min(...blocks.map(block=>block.start));
+  const end=Math.max(...blocks.map(block=>block.end));
+  const points=[...new Set([start,end,...blocks.flatMap(block=>[block.start,block.end]),
+    ...Array.from({length:24},(_,i)=>i*60).filter(time=>time>start&&time<end)])].sort((a,b)=>a-b);
+  const widths=[74],heights=[26,...points.slice(1).map(()=>23)];
+  const cells=[];
+  const reserve=(row,col,text,{rows=1,cols=1,format,header=false}={})=>{
+    const fill=format?.fill||(header?'DDEAF9':'FFFFFF');
+    cells.push({row,col,rows,cols,text,fill,ink:inkFor(fill),edges:format?.borders??{},header});
+  };
+  reserve(0,0,'Hora',{header:true});
+  points.slice(0,-1).forEach((time,index)=>reserve(index+1,0,`${hour(time/60)}–${hour(points[index+1]/60)}`,{header:true}));
+  days.forEach((day,index)=>{
+    const items=blocks.filter(block=>block.day===index+1);
+    const lanes=[];
+    const positioned=items.map(block=>{
+      let lane=lanes.findIndex(finish=>finish<=block.start);
+      if(lane<0)lane=lanes.length;
+      lanes[lane]=block.end;
+      return {...block,lane};
+    });
+    const base=widths.length,count=Math.max(lanes.length,1);
+    widths.push(...Array(count).fill(205/count));
+    reserve(0,base,day,{cols:count,header:true});
+    const occupied=new Set();
+    for(const block of positioned){
+      const row=points.indexOf(block.start)+1,rows=points.indexOf(block.end)+1-row;
+      reserve(row,base+block.lane,block.text,{rows,format:block.format});
+      for(let i=0;i<rows;i++)occupied.add(`${row+i}|${block.lane}`);
+    }
+    for(let row=1;row<points.length;row++){
+      for(let lane=0;lane<count;lane++){
+        if(!occupied.has(`${row}|${lane}`))reserve(row,base+lane,'');
+      }
+    }
+  });
+  for(const cell of cells){
+    const width=widthsOf(widths.slice(cell.col,cell.col+cell.cols));
+    cell.lines=cell.text.split('\n').flatMap(line=>wrap(line,font,9,width-12));
+    const available=widthsOf(heights.slice(cell.row,cell.row+cell.rows));
+    if(cell.lines.length*12+12>available)heights[cell.row+cell.rows-1]+=cell.lines.length*12+12-available;
+  }
+  return {title,widths,heights,cells};
+};
+
+const pdfColor = value => rgb(...value.match(/../g).map(part=>parseInt(part,16)/255));
+const borderOf = (cell,edge)=>cell.edges[edge]??{style:'single',color:'CAD4E1',size:4};
+const visibleBorder = edge=>!['nil','none'].includes(edge.style);
+const finalSchedulePdf = async ({headings,cycles}) => {
+  const pdf=await PDFDocument.create();
+  const font=await pdf.embedFont(StandardFonts.Helvetica);
+  const bold=await pdf.embedFont(StandardFonts.HelveticaBold);
+  for(const grid of cycles){
+    const width=widthsOf(grid.widths)+64;
+    const titles=[...headings,grid.title].flatMap(line=>wrap(line,bold,12,width-64));
+    const topHeight=titles.length*17+24;
+    const height=Math.max(842,widthsOf(grid.heights)+topHeight+40);
+    const page=pdf.addPage([width,height]);
+    titles.forEach((line,i)=>page.drawText(line,{x:32,y:height-28-i*17,font:bold,size:12,color:pdfColor('172940')}));
+    for(const cell of grid.cells){
+      const x=32+widthsOf(grid.widths.slice(0,cell.col));
+      const top=height-topHeight-10-widthsOf(grid.heights.slice(0,cell.row));
+      const w=widthsOf(grid.widths.slice(cell.col,cell.col+cell.cols));
+      const h=widthsOf(grid.heights.slice(cell.row,cell.row+cell.rows));
+      page.drawRectangle({x,y:top-h,width:w,height:h,color:pdfColor(cell.fill)});
+    }
+    for(const cell of grid.cells){
+      const x=32+widthsOf(grid.widths.slice(0,cell.col));
+      const top=height-topHeight-10-widthsOf(grid.heights.slice(0,cell.row));
+      const w=widthsOf(grid.widths.slice(cell.col,cell.col+cell.cols));
+      const h=widthsOf(grid.heights.slice(cell.row,cell.row+cell.rows));
+      const segments={top:[x,top,x+w,top],bottom:[x,top-h,x+w,top-h],left:[x,top,x,top-h],right:[x+w,top,x+w,top-h]};
+      for(const [side,[x1,y1,x2,y2]] of Object.entries(segments)){
+        const edge=borderOf(cell,side);
+        if(!visibleBorder(edge))continue;
+        const thickness=edge.size/8;
+        const offsets=edge.style==='double'?[-thickness/2,thickness/2]:[0];
+        const dashArray=edge.style.includes('dash')?[3,2]:edge.style==='dotted'?[1,2]:undefined;
+        for(const offset of offsets){
+          const dx=x1===x2?offset:0,dy=y1===y2?offset:0;
+          page.drawLine({start:{x:x1+dx,y:y1+dy},end:{x:x2+dx,y:y2+dy},
+            thickness:thickness/offsets.length,color:pdfColor(edge.color),dashArray});
+        }
+      }
+      cell.lines.forEach((line,i)=>page.drawText(line,{x:x+6,y:top-13-i*12,font,size:9,color:pdfColor(cell.ink)}));
+    }
+  }
+  return Buffer.from(await pdf.save());
+};
+
+const excelBorder = edge => visibleBorder(edge)?{
+  style:({double:'double',dashed:'dashed',dotted:'dotted'})[edge.style]||(edge.size>=12?'medium':'thin'),
+  color:{argb:'FF'+edge.color},
+}:{style:undefined};
+const finalScheduleExcel = async ({headings,cycles}) => {
+  const workbook=new ExcelJS.Workbook();
+  for(const grid of cycles){
+    const sheet=workbook.addWorksheet(grid.title.slice(0,31));
+    sheet.columns=grid.widths.map(width=>({width:Math.max(2,width/5.7)}));
+    for(const line of [...headings,grid.title]){
+      const row=sheet.addRow([line]);
+      sheet.mergeCells(row.number,1,row.number,grid.widths.length);
+      row.font={bold:true};
+      row.height=20;
+    }
+    const first=sheet.rowCount+1;
+    grid.heights.forEach((height,index)=>{sheet.getRow(first+index).height=Math.min(height*1.2,409);});
+    for(const cell of grid.cells){
+      const r=first+cell.row,c=cell.col+1;
+      if(cell.rows>1||cell.cols>1)sheet.mergeCells(r,c,r+cell.rows-1,c+cell.cols-1);
+      const target=sheet.getCell(r,c);
+      target.value=cell.text;
+      target.alignment={wrapText:true,vertical:'top'};
+      target.font={size:10,bold:cell.header,color:{argb:'FF'+cell.ink}};
+      target.fill={type:'pattern',pattern:'solid',fgColor:{argb:'FF'+cell.fill}};
+      target.border=Object.fromEntries(['top','bottom','left','right'].map(side=>[side,excelBorder(borderOf(cell,side))]));
+    }
+    sheet.views=[{state:'frozen',xSplit:1,ySplit:first}];
+    sheet.pageSetup={orientation:'landscape',paperSize:8,fitToPage:true,fitToWidth:1,fitToHeight:0};
+  }
+  return Buffer.from(await workbook.xlsx.writeBuffer());
+};
+
+const xml = value => String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'')
+  .replace(/[&<>]/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[char]);
+const wordParagraph = (value,color='172940',bold=false) => String(value??'').split('\n').map(line =>
+  `<w:p><w:pPr><w:spacing w:after="0" w:line="240"/></w:pPr><w:r><w:rPr><w:sz w:val="18"/><w:color w:val="${color}"/>${bold?'<w:b/>':''}</w:rPr><w:t xml:space="preserve">${xml(line)}</w:t></w:r></w:p>`).join('');
+const finalScheduleWord = ({headings,cycles}) => {
+  const zip=new JSZip();
+  const table=grid=>{
+    const allRows=grid.heights.map((height,index)=>{
+      const cells=grid.cells.filter(cell=>cell.row<=index&&cell.row+cell.rows>index).sort((a,b)=>a.col-b.col);
+      const content=cells.map(cell=>{
+        const first=cell.row===index,last=cell.row+cell.rows-1===index;
+        const edges=['top','left','bottom','right'].map(side=>{
+          const edge=borderOf(cell,side);
+          const style=(side==='top'&&!first)||(side==='bottom'&&!last)?'nil':edge.style;
+          const allowed=['nil','none','single','double','dashed','dotted','thick'];
+          return `<w:${side} w:val="${allowed.includes(style)?style:'single'}" w:sz="${edge.size}" w:color="${edge.color}"/>`;
+        }).join('');
+        const width=widthsOf(grid.widths.slice(cell.col,cell.col+cell.cols));
+        return `<w:tc><w:tcPr><w:tcW w:w="${Math.round(width*20)}" w:type="dxa"/>`+
+          (cell.cols>1?`<w:gridSpan w:val="${cell.cols}"/>`:'')+
+          (cell.rows>1?(first?'<w:vMerge w:val="restart"/>':'<w:vMerge/>'):'')+
+          `<w:tcBorders>${edges}</w:tcBorders><w:shd w:val="clear" w:fill="${cell.fill}"/></w:tcPr>`+
+          (first?wordParagraph(cell.text,cell.ink,cell.header):'<w:p/>')+'</w:tc>';
+      }).join('');
+      return `<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="${Math.round(height*20)}" w:hRule="atLeast"/>${index===0?'<w:tblHeader/>':''}</w:trPr>${content}</w:tr>`;
+    }).join('');
+    return `<w:tbl><w:tblPr><w:tblW w:w="${Math.round(widthsOf(grid.widths)*20)}" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>`+
+      `<w:tblGrid>${grid.widths.map(width=>`<w:gridCol w:w="${Math.round(width*20)}"/>`).join('')}</w:tblGrid>${allRows}</w:tbl>`;
+  };
+  const body=cycles.map((cycle,i)=>(i?'<w:p><w:r><w:br w:type="page"/></w:r></w:p>':'')+
+    [...headings,cycle.title].map(line=>wordParagraph(line,'172940',true)).join('')+table(cycle)).join('');
+  zip.file('[Content_Types].xml','<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  zip.file('_rels/.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  zip.file('word/document.xml',`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}<w:sectPr><w:pgSz w:w="23810" w:h="16838" w:orient="landscape"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="360" w:footer="360" w:gutter="0"/></w:sectPr></w:body></w:document>`);
+  return zip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+};
+
+const finalScheduleFormats = new Map([
+  ['pdf',['application/pdf',finalSchedulePdf]],
+  ['docx',['application/vnd.openxmlformats-officedocument.wordprocessingml.document',finalScheduleWord]],
+  ['xlsx',['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',finalScheduleExcel]],
+]);
+export const exportFinalSchedule = async (periodId,careerId,format) => {
+  const handler=finalScheduleFormats.get(format);
+  if(!handler)invalid('Selecciona PDF, Word o Excel.');
+  const schedule=await finalSchedule(periodId,careerId);
+  const metrics=await (await PDFDocument.create()).embedFont(StandardFonts.Helvetica);
+  const cycles=schedule.cycles.map(cycle=>scheduleGrid(cycle,metrics));
+  return {mime:handler[0],bytes:await handler[1]({...schedule,cycles}),name:`${schedule.name}.${format}`};
 };
 
 export const exportSchedule = async (periodId,career,documentIds = [],position = 'ANTES') => {

@@ -87,7 +87,7 @@ export const teacherHourIssues = (personal) => ({
   }),
 });
 
-export const getLoad = async (periodId, tx, { includeExternal = false } = {}) => {
+export const getLoad = async (periodId, tx, { includeExternal = false, includeProvisional = false } = {}) => {
   const period = await periodOf(periodId,tx);
   if (!period.horario_importado && period.encabezado?.carga) return period.encabezado.carga;
   let wordOffersByAssignment=new Map();
@@ -119,7 +119,16 @@ export const getLoad = async (periodId, tx, { includeExternal = false } = {}) =>
     ofertas=ofertas.filter(offer=>offerAssignments.has(String(offer.id))||priorIds.has(offer.asignacion_id))
       .map(item=>({...item,asignacion_id:offerAssignments.get(String(item.id))??item.asignacion_id}));
 
-    const generated=await rows(`SELECT c.*,m.modalidad,m.origen,m.horas_academicas,f.cursos fusion_programada,
+    const provisional=includeProvisional&&!period.carga_generada_en;
+    const source=provisional?`SELECT m.id materia_importada_id,m.periodo_id,m.docente_id,dp.id docente_periodo_id,
+      COALESCE((f.detalle_legacy->>'horas_compartidas')::numeric,m.horas_academicas) horas_semanales,
+      m.horas_academicas horas_programadas
+      FROM public.horario_materia m
+      JOIN public.docente_periodo dp ON dp.periodo_id=m.periodo_id AND dp.docente_id=m.docente_id
+      JOIN public.horario_importacion i ON i.id=m.importacion_id AND i.confirmado
+      LEFT JOIN public.horario_fusion f ON f.fusion_legacy_id=m.fusion_id AND f.periodo_id=m.periodo_id
+      WHERE m.periodo_id=$1 AND m.asignacion_id IS NULL`:'SELECT * FROM public.carga_horario_generada WHERE periodo_id=$1';
+    const generated=await rows(`WITH carga AS (${source}) SELECT c.*,m.modalidad,m.origen,m.horas_academicas,f.cursos fusion_programada,
       g.ciclo grupo_ciclo,g.seccion,g.etiqueta grupo_etiqueta,g.grupo_academico_id,g.malla_referencia,
       cr.id carrera_id,cr.codigo carrera,cr.nombre carrera_nombre,
       COALESCE((SELECT json_agg(json_build_object('id',ai.id,'asignatura_id',ai.asignatura_id,'codigo',COALESCE(r.codigo,ai.codigo),
@@ -131,12 +140,12 @@ export const getLoad = async (periodId, tx, { includeExternal = false } = {}) =>
         FROM public.horario_materia_asignatura x JOIN public.horario_asignatura_importada ai ON ai.id=x.asignatura_importada_id
         LEFT JOIN public.asignatura_semestral r ON r.id=ai.asignatura_id AND r.periodo_id=ai.periodo_id
         WHERE x.materia_id=m.id),'[]'::json) asignaturas
-      FROM public.carga_horario_generada c
+      FROM carga c
       JOIN public.horario_materia m ON m.id=c.materia_importada_id
       JOIN public.horario_grupo_importado g ON g.id=m.grupo_importado_id
       JOIN public.carrera cr ON cr.id=g.carrera_id
       LEFT JOIN public.horario_fusion f ON f.materia_principal_id=m.id
-      WHERE c.periodo_id=$1 AND m.tipo='CLASE' AND ${visibleMatter('m')} ORDER BY c.id`,[period.id],tx);
+      WHERE c.periodo_id=$1 AND m.tipo='CLASE' AND ${visibleMatter('m')} ORDER BY c.materia_importada_id`,[period.id],tx);
     for(const item of generated){
       const id='WORD-'+item.materia_importada_id;
       const subjects=Array.isArray(item.asignaturas)?item.asignaturas:[];
@@ -158,7 +167,7 @@ export const getLoad = async (periodId, tx, { includeExternal = false } = {}) =>
         modalidad:shared?'REGULAR':item.modalidad,horas_semanales:Number(item.horas_semanales),horas:Number(item.horas_semanales),
         fusion_id:fusion?id:null,fusion_nombre:fusion?'FUSION '+fusionAnchor:null,
         horas_fusion:fusion?Number(item.horas_semanales):null,fusion_habilitada:fusion,fusion_pdf:fusion,
-        observaciones:'Carga generada desde el horario Word finalizado',ofertas};
+        observaciones:provisional?null:'Carga generada desde el horario Word finalizado',ofertas};
       raw.push(assignment);
       wordOffersByAssignment.set(id,offers);
     }

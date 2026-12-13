@@ -41,8 +41,8 @@ export const checkTeacher = async(req,res)=>res.json(await checkTeacherIdentity(
 export const staffDeletionImpact = async(req,res)=>res.json(await inspectTeacherDeletion(req.params.id));
 export const removeStaff = async(req,res)=>{await deleteTeacher(req.params.id,req.body?.revision);res.sendStatus(204);};
 export const importWord = async(req,res)=>res.json(await imported.previewWord(req.params.period,req.body,decodeURIComponent(req.get('X-Filename')||'horario.docx'),req.query.carrera_id));
-export const imports = async(req,res)=>res.json(await imported.listImports(req.params.period));
-export const readImport = async(req,res)=>res.json(await imported.readImport(req.params.period,req.params.id));
+export const imports = async(req,res)=>res.set('Cache-Control','no-store').json(await imported.listImports(req.params.period));
+export const readImport = async(req,res)=>res.set('Cache-Control','no-store').json(await imported.readImport(req.params.period,req.params.id));
 export const removeImport = async(req,res)=>{await imported.deleteImport(req.params.period,req.params.id,req.body);res.sendStatus(204);};
 export const correctImport = async(req,res)=>res.json(await imported.saveResolutions(req.params.period,req.params.id,req.body));
 export const confirmImport = async(req,res)=>res.json(await imported.confirmImport(req.params.period,req.params.id));
@@ -75,7 +75,7 @@ export const authorizeFusion = async (req,res) => {
   const result = await saveScheduleFusion(req.params.period,req.body);
   res.status(result.fusion ? 201 : 200).json(result);
 };
-export const readLoad = async (req,res) => res.json(await load.getLoad(req.params.period));
+export const readLoad = async (req,res) => res.set('Cache-Control','no-store').json(await load.getLoad(req.params.period,undefined,{includeProvisional:true}));
 export const saveAssignment = async (req,res) => res.status(req.params.id ? 200 : 201).json(await load.saveAssignment(req.params.period,req.body,req.params.id));
 export const removeAssignment = async (req,res) => { await load.removeAssignment(req.params.period,req.params.id,req.body); res.sendStatus(204); };
 export const completeLoad = async (req,res) => res.json(await load.completeLoad(req.params.period));
@@ -93,6 +93,11 @@ export const apply = async (req,res) => res.json(await schedule.applySchedule(re
 export const previewLoad = async (req,res) => res.json(await reports.loadReport(req.params.period));
 export const exportLoad = async (req,res) => send(res,await reports.exportLoad(req.params.period),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','carga-academica.xlsx');
 export const previewSchedule = async (req,res) => res.json(await reports.scheduleReport(req.params.period,req.params.career));
+export const exportFinalSchedule = async (req,res) => {
+ const file=await reports.exportFinalSchedule(req.params.period,req.params.career,req.params.format);
+ res.set('Cache-Control','no-store');
+ send(res,file.bytes,file.mime,file.name);
+};
 export const exportSchedule = async (req,res) => send(res,await reports.exportSchedule(req.params.period,req.params.career,req.body?.documentos,req.body?.posicion),'application/pdf','horarios.pdf');
 
 

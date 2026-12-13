@@ -1,3 +1,4 @@
+import db from '../config/db.js';
 import {atomic,conflict,idOf,invalid,notFound,one,periodOf,putRow,rows} from './database.js';
 import {parseWordSchedule,wordKey} from './word-schedule.parser.js';
 import {externalTeacherCanTeach,getOffers,getTeachingStaff,saveAssignmentForPeriod,validateCompletedContractedLoads} from './load.service.js';
@@ -6,8 +7,7 @@ import {contractedLoad,contractedLoadIssue} from './contracted-load.js';
 import {registerSemesterCourse} from './semester-course.service.js';
 import {listFusions} from './fusion.service.js';
 import {visibleMatter} from './schedule-fusion.service.js';
-import {matchesPermittedFusion,permittedFusionsForPeriod} from './fusion-equivalences.js';
-import {hasConfirmedRoom,overlaps,roomsMatch,scheduleConflicts} from './imported-schedule.rules.js';
+import {hasConfirmedRoom,isPracticeBlock,overlaps,roomsMatch,scheduleConflicts} from './imported-schedule.rules.js';
 
 const teacherKey=name=>wordKey(name).replace(/^(?:dr|dra|mg|mag|lic|prof|porf|ing|mtro|mtra)\s+/,'').split(' ').filter((part,index,all)=>index===0||part!==all[index-1]).join(' ');
 const clock=hour=>{const minutes=Math.round(hour*60);return String(Math.floor(minutes/60)).padStart(2,'0')+':'+String(minutes%60).padStart(2,'0');};
@@ -41,20 +41,22 @@ const wordCatalog=(period,career,tx)=>rows(`WITH fichas AS (
 const isCpg2019=(catalog,plan)=>plan==='2019'&&catalog[0]?.escuela==='CPG';
 const activeCatalogMatches=(catalog,code,cycle)=>code&&cycle?catalog.filter(row=>
   String(row.codigo??'').trim().toUpperCase()===String(code).trim().toUpperCase()&&Number(row.ciclo)===Number(cycle)):[];
-const catalogSubject=(catalog,code,cycle,plan)=>{
- if(!code)return null;
+const catalogCandidates=(catalog,code,cycle,plan)=>{
+ if(!code)return [];
  if(isCpg2019(catalog,plan)){
-  if(!cycle)return null;
-  const antigua=catalog.filter(row=>wordKey(row.malla)==='antigua'&&
+  if(!cycle)return [];
+  return catalog.filter(row=>wordKey(row.malla)==='antigua'&&
    wordKey(row.codigo)===wordKey(code)&&Number(row.ciclo)===Number(cycle));
-  return antigua.length===1?antigua[0]:null;
  }
  const matches=catalog.filter(row=>wordKey(row.codigo)===wordKey(code)&&(!cycle||Number(row.ciclo)===Number(cycle)));
  const exact=matches.filter(row=>!plan||wordKey(row.malla)===wordKey(plan)||String(row.anio)===String(plan));
- if(exact.length)return exact.length===1?exact[0]:null;
+ if(exact.length)return exact;
  const alias=plan==='2022'?'nueva':null;
- const legacy=matches.filter(row=>row.escuela==='CPG'&&row.anio==null&&wordKey(row.malla)===alias);
- return legacy.length===1?legacy[0]:null;
+ return matches.filter(row=>row.escuela==='CPG'&&row.anio==null&&wordKey(row.malla)===alias);
+};
+const catalogSubject=(catalog,code,cycle,plan)=>{
+ const candidates=catalogCandidates(catalog,code,cycle,plan);
+ return candidates.length===1?candidates[0]:null;
 };
 const matchingRooms=(label,rooms)=>label?rooms.filter(room=>roomsMatch(label,room.codigo)||roomsMatch(label,room.nombre)):[];
 const updatePhase=(period,phase,tx)=>rows('UPDATE public.periodo_academico SET horario_estado=$2 WHERE id=$1',[idOf(period),phase],tx);
@@ -78,7 +80,7 @@ const roomEditableSlot=slot=>slot.aula_manual||slotWithoutRoom(slot);
 const previewFor=async(record,tx)=>{
  const ctx=await context(record.periodo_id,tx),career=record.original.carrera_id;
  const catalog=await wordCatalog(record.periodo_id,career,tx);
- const existingMatters=await rows(`SELECT m.clave,g.ciclo,g.seccion,ARRAY(
+ const existingMatters=await rows(`SELECT m.clave,m.origen->>'nombre' nombre,g.ciclo,g.seccion,ARRAY(
    SELECT ai.codigo FROM public.horario_materia_asignatura x
    JOIN public.horario_asignatura_importada ai ON ai.id=x.asignatura_importada_id WHERE x.materia_id=m.id
   ) codigos FROM public.horario_materia m
@@ -86,8 +88,7 @@ const previewFor=async(record,tx)=>{
   LEFT JOIN public.horario_grupo_importado g ON g.id=m.grupo_importado_id
   WHERE m.periodo_id=$1 AND m.importacion_id<>$2
    AND COALESCE(g.carrera_id,NULLIF(i.original->>'carrera_id','')::bigint)=$3`,[record.periodo_id,record.id,career],tx);
- const existingKeys=new Set(existingMatters.flatMap(({clave,ciclo,seccion,codigos})=>
-  ciclo&&codigos.length&&codigos.every(Boolean)?[clave,[ciclo,[...codigos].sort().join('+'),seccion].join('|')]:[clave]));
+
  const missingElectiveDetails=record.original.unidades.some(unit=>unit.tipo==='CLASE'&&!unit.codigo&&
   unit.asignaturas_posibles==null&&/^electivo\b/.test(wordKey(unit.nombre))&&/^20\d{2}$/.test(unit.malla??''));
  const legacyNative=record.confirmado&&record.original.unidades.some(unit=>unit.tipo==='CLASE'&&/^20\d{2}$/.test(unit.malla??''));
@@ -106,32 +107,44 @@ const previewFor=async(record,tx)=>{
   const groups=ctx.grupos.filter(g=>g.carrera_id===career&&(!unit.ciclo||g.ciclo===unit.ciclo)&&(!sectionKey(unit.seccion)||sectionKey(g.seccion)===sectionKey(unit.seccion)));
    const blockMappings=unit.bloques.map(block=>{
     const matching=matchingRooms(block.aula_original,ctx.ambientes);
-    return {inicio:block.inicio,fin:block.fin,ambiente_id:matching.length===1?matching[0].id:null};
+    const active=matching.filter(room=>room.activo&&(!room.carrera_id||room.carrera_id===career));
+    return {inicio:block.inicio,fin:block.fin,ambiente_id:active.length===1?active[0].id:null};
    });
-  const automatic={oferta_ids:codes.length>1?[]:sameName.length===1?[sameName[0].id]:exact.length===1?[exact[0].id]:[],grupo_id:groups.length===1?groups[0].id:'',
+  const automatic={oferta_ids:codes.length===1&&sameName.length===1?[sameName[0].id]:[],grupo_id:groups.length===1?groups[0].id:'',
     ciclo:unit.ciclo??'',seccion:unit.seccion??'',docente_id:unit.docente_original&&teachers.length===1?teachers[0].docente_id:'',
     bloques:blockMappings,modalidad:codes.length>1&&!hasSharedCodes(unit)?'FUSION':'REGULAR'};
-  const seleccion={...automatic,...record.resoluciones[unit.clave]};
+  const saved=record.resoluciones[unit.clave];
+  const seleccion={...automatic,ciclo:unit.ciclo??unit.ciclo_referencia??'',bloques:blockMappings.map((block,index)=>({
+   ...block,dia:saved?.bloques?.[index]?.dia,inicio:block.inicio??saved?.bloques?.[index]?.inicio,
+   fin:block.fin??saved?.bloques?.[index]?.fin,
+  }))};
+  const ambiguousCodes=codes.filter(code=>(hasSharedCodes(unit)?activeCatalogMatches(catalog,code,seleccion.ciclo||unit.ciclo):
+   catalogCandidates(catalog,code,seleccion.ciclo||unit.ciclo,unit.malla)).length>1);
   const subjectChecks=(unit.asignaturas??[]).map(subject=>{
    if(!hasSharedCodes(unit))return {...subject,asignatura_id:catalogSubject(catalog,subject.codigo,unit.ciclo,unit.malla)?.id??null};
    const matches=activeCatalogMatches(catalog,subject.codigo,seleccion.ciclo||unit.ciclo);
    const match=matches.length===1?matches[0]:null;
-   return {...subject,nombre:match?.nombre??subject.nombre,asignatura_id:match?.id??null,
+   return {...subject,asignatura_id:match?.id??null,
     ...(matches.length!==1&&{revision_catalogo:matches.length?'Varias fichas activas coincidentes.':'Falta una ficha activa en el catálogo.'})};
   });
   return {...unit,asignaturas:subjectChecks,
+   ...(ambiguousCodes.length&&{fuente_contradictoria:true,alertas:[...unit.alertas,
+    'Hay varias fichas de catálogo para '+ambiguousCodes.join(', ')+'. Revisa la malla y el código.']}),
    ...(unit.revisar_docente_word&&{coincidencias_docente:teachers.length}),
    ...(asignaturas_posibles&&{asignaturas_posibles}),bloques:unit.bloques.map((block,index)=>({
    ...resolveBlock(block,seleccion.bloques?.[index]),
    dia_por_resolver:block.dia==null,hora_por_resolver:block.inicio==null||block.fin==null,
-  })),posible_duplicado:existingKeys.has(unit.clave),seleccion,candidatos:exact.map(o=>o.id)};
+  })),posible_duplicado:existingMatters.some(({clave,ciclo,seccion,codigos,nombre})=>
+    wordKey(nombre)===wordKey(unit.nombre)&&(clave===unit.clave||
+     [ciclo,[...codigos].sort().join('+'),seccion].join('|')===unit.clave)),seleccion,candidatos:exact.map(o=>o.id)};
  });
  if(!record.confirmado&&unidades.some(unit=>unit.revisar_docente_word))await planWordTeachers(record,unidades,ctx,tx);
+
   const period=await one('SELECT horario_estado,carga_generada_en FROM public.periodo_academico WHERE id=$1',[record.periodo_id],tx);
  const materias=await rows(`SELECT m.*,d.nombre_completo docente,dp.tipo docente_tipo,gi.etiqueta grupo_etiqueta,gi.seccion grupo_seccion,
    gi.ciclo grupo_ciclo,gi.carrera_id,c.nombre carrera_nombre,gi.grupo_academico_id,f.cursos fusion_programada,
    ARRAY(SELECT oferta_id FROM public.horario_materia_oferta x WHERE x.materia_id=m.id ORDER BY oferta_id) oferta_ids,
-   COALESCE((SELECT json_agg(json_build_object('id',ai.id,'codigo',COALESCE(r.codigo,ai.codigo),'nombre',COALESCE(r.nombre,ai.nombre),'ciclo',COALESCE(r.ciclo,ai.ciclo),
+   COALESCE((SELECT json_agg(json_build_object('id',ai.id,'codigo',ai.codigo,'nombre',ai.nombre,'ciclo',ai.ciclo,
       'asignatura_id',ai.asignatura_id,'creditos',CASE WHEN r.id IS NULL THEN ai.creditos ELSE r.creditos END,
       'teoria',CASE WHEN r.id IS NULL THEN ai.horas_teoria ELSE r.horas_teoria END,
       'practica',CASE WHEN r.id IS NULL THEN ai.horas_practica ELSE r.horas_practica END,
@@ -167,23 +180,38 @@ const previewFor=async(record,tx)=>{
   return {...publicRecord,tablas:record.original.tablas,avisos:record.original.avisos,unidades, ...ctx,carrera_id:record.original.carrera_id,materias:confirmedMatters,sesiones,
    horario_estado:period.horario_estado,carga_generada:Boolean(period.carga_generada_en)};
 };
+const refreshDraft=async record=>{
+ if(record.confirmado||record.original.version_lectura===4)return record;
+ const parsed=await parseWordSchedule(record.documento);
+ if(parsed.sha256!==record.sha256)conflict('El Word archivado no coincide con la huella de la importación.');
+ const originales=new Map(record.original.unidades.map(unit=>[unit.clave,unit]));
+ const resoluciones=Object.fromEntries(parsed.unidades.flatMap(unit=>{
+  const old=originales.get(unit.clave),resolution=record.resoluciones[unit.clave];
+  return old&&resolution&&JSON.stringify(old.bloques.map(b=>[b.tabla,b.fila,b.columna,b.dia]))===
+   JSON.stringify(unit.bloques.map(b=>[b.tabla,b.fila,b.columna,b.dia]))?[[unit.clave,resolution]]:[];
+ }));
+ return {...record,original:{...parsed,carrera_id:record.original.carrera_id},resoluciones};
+};
 const recordOf=async(period,id,tx)=>await one('SELECT * FROM public.horario_importacion WHERE id=$1 AND periodo_id=$2',[idOf(id),idOf(period)],tx)??notFound();
 export const previewWord=(period,buffer,name,career)=>atomic(async tx=>{
  await writableImportPeriod(period,tx);
  const c=await one('SELECT id FROM public.carrera WHERE id=$1 AND activa',[idOf(career)],tx);if(!c)invalid('Selecciona una carrera.');
  let parsed;try{parsed=await parseWordSchedule(buffer);}catch(error){invalid(error.message);}
  const previous=await one('SELECT * FROM public.horario_importacion WHERE periodo_id=$1 AND sha256=$2',[period,parsed.sha256],tx);
+ if(previous&&String(previous.original.carrera_id)!==String(c.id))
+  conflict('Este Word ya está asociado a otra escuela de este semestre. Selecciona el documento de la escuela correcta.');
  const record=previous??await putRow('horario_importacion',{periodo_id:period,nombre_archivo:String(name??'horario.docx').split(/[\\/]/).pop().slice(0,240),sha256:parsed.sha256,
   documento:buffer,original:JSON.stringify({...parsed,carrera_id:c.id})},tx);
  if(!record.confirmado)await updatePhase(period,'REVISION',tx);
- return previewFor(record,tx);
+ return previewFor(await refreshDraft(record),tx);
 });
 export const listImports=period=>rows(`SELECT h.id,h.nombre_archivo,h.confirmado,h.creado,
   NULLIF(h.original->>'carrera_id','')::bigint carrera_id,c.nombre carrera_nombre,c.codigo carrera_codigo
  FROM public.horario_importacion h
  LEFT JOIN public.carrera c ON c.id=NULLIF(h.original->>'carrera_id','')::bigint
  WHERE h.periodo_id=$1 ORDER BY h.id`,[idOf(period)]);
-export const readImport=(period,id)=>atomic(async tx=>previewFor(await recordOf(period,id,tx),tx));
+export const readImport=(period,id)=>db.transaction({isolationLevel:'REPEATABLE READ',readOnly:true},
+ async tx=>previewFor(await refreshDraft(await recordOf(period,id,tx)),tx));
 export const removeImportRows=async(period,record,tx)=>{
  await rows("SELECT set_config('app.delete_word_import_id',$1,true)",[String(record.id)],tx);
  const state=await one('SELECT horario_estado FROM public.periodo_academico WHERE id=$1 FOR UPDATE',[idOf(period)],tx);
@@ -213,6 +241,9 @@ export const removeImportRows=async(period,record,tx)=>{
   WHERE g.importacion_id=$1 AND EXISTS (
    SELECT 1 FROM public.horario_materia m WHERE m.grupo_importado_id=g.id AND m.importacion_id<>$1)`,[record.id],tx);
  await rows('DELETE FROM public.sesion_horario WHERE materia_importada_id IN (SELECT id FROM public.horario_materia WHERE importacion_id=$1)',[record.id],tx);
+ await rows(`DELETE FROM public.horario_fusion f WHERE f.periodo_id=$1 AND EXISTS (
+  SELECT 1 FROM public.horario_materia m WHERE m.importacion_id=$2 AND m.periodo_id=f.periodo_id
+   AND (m.id=f.materia_principal_id OR m.id=ANY(f.materias_consolidadas)))`,[idOf(period),record.id],tx);
  await rows('DELETE FROM public.carga_horario_generada WHERE materia_importada_id IN (SELECT id FROM public.horario_materia WHERE importacion_id=$1)',[record.id],tx);
  await rows('DELETE FROM public.horario_materia_oferta WHERE materia_id IN (SELECT id FROM public.horario_materia WHERE importacion_id=$1)',[record.id],tx);
  await rows('DELETE FROM public.horario_materia WHERE importacion_id=$1',[record.id],tx);
@@ -228,6 +259,7 @@ export const removeImportRows=async(period,record,tx)=>{
  await updatePhase(period,await phaseForSchedule(period,tx),tx);
 };
 export const deleteImport=(period,id,options={})=>atomic(async tx=>{
+ await one('SELECT id FROM public.periodo_academico WHERE id=$1 FOR UPDATE',[idOf(period)],tx);
  const p=await periodOf(period,tx),record=await recordOf(p.id,id,tx);
  if(p.horario_estado==='FINALIZADO'&&options.confirmar_finalizado!==true)
   conflict('El horario está finalizado. Confirma explícitamente que quieres reabrirlo y eliminar esta importación.');
@@ -235,9 +267,9 @@ export const deleteImport=(period,id,options={})=>atomic(async tx=>{
  return {eliminada:true,reabierto:p.horario_estado==='FINALIZADO'};
 });
 export const saveResolutions=(period,id,body)=>atomic(async tx=>{
- await writableImportPeriod(period,tx);const record=await recordOf(period,id,tx);if(record.confirmado)conflict('La importación ya está confirmada. Sus bloques están protegidos.');
+ await writableImportPeriod(period,tx);const record=await refreshDraft(await recordOf(period,id,tx));if(record.confirmado)conflict('La importación ya está confirmada. Sus bloques están protegidos.');
  const validKeys=new Set(record.original.unidades.map(u=>u.clave));
- const fields=['oferta_ids','grupo_id','docente_id','docente_confirmado','modalidad','fusion_id','horas_dirigido','bloques','ciclo','seccion','nombres','grupo_compartido_verificado'];
+ const fields=['oferta_ids','grupo_id','docente_id','docente_confirmado','modalidad','fusion_id','horas_dirigido','bloques','ciclo','seccion','nombres','grupo_compartido_verificado','fuente_revisada','codigo_corregido'];
  if(!body?.resoluciones||typeof body.resoluciones!=='object'||Array.isArray(body.resoluciones))invalid('Indica las correcciones de la previsualización.');
  const resolutions={...record.resoluciones};
  const ctx=await context(period,tx);
@@ -253,6 +285,11 @@ export const saveResolutions=(period,id,body)=>atomic(async tx=>{
   if(value.seccion!=null&&String(value.seccion)!==String(unit.seccion??'')){
    if(unit.seccion)invalid('El grupo identificado en el Word no se puede cambiar.');
    if(!['','A','B'].includes(String(value.seccion).toUpperCase()))invalid('Selecciona un grupo A, B o único.');
+  }
+  if(value.codigo_corregido!=null&&value.codigo_corregido!==''){
+   if(!unit.codigo_por_verificar||typeof value.codigo_corregido!=='string'||!/^[A-Z0-9][A-Z0-9._-]{1,29}$/i.test(value.codigo_corregido.trim())||
+    wordKey(value.codigo_corregido)===wordKey(unit.codigo))invalid('Indica un código distinto, verificado en el documento, para este curso.');
+   value.codigo_corregido=value.codigo_corregido.trim().toUpperCase();
   }
   if(value.nombres!=null){
    const codes=new Set(unit.codigos??[]);
@@ -289,7 +326,7 @@ export const saveResolutions=(period,id,body)=>atomic(async tx=>{
   }
   resolutions[key]=value;
  }
- await rows('UPDATE public.horario_importacion SET resoluciones=$2 WHERE id=$1',[record.id,JSON.stringify(resolutions)],tx);
+ await rows('UPDATE public.horario_importacion SET resoluciones=$2,original=$3 WHERE id=$1',[record.id,JSON.stringify(resolutions),JSON.stringify(record.original)],tx);
  await updatePhase(period,'REVISION',tx);
  return previewFor({...record,resoluciones:resolutions},tx);
 });
@@ -301,13 +338,6 @@ const blocksFor=(unit,selection)=>unit.bloques.map((original,index)=>{
   ', día '+(block.dia??'sin identificar')+'): '+(original.duda_horario||'Revisa el intervalo horario en la vista previa.'));
  return {...block,ambiente_id:block.ambiente_id?String(idOf(block.ambiente_id)):null};
 });
-const resolvedCycle=(unit,selection)=>{
- const value=selection.ciclo==null||selection.ciclo===''?unit.ciclo:Number(selection.ciclo);
- if(!Number.isInteger(Number(value))||Number(value)<1||Number(value)>10)
-  invalid('Completa el ciclo curricular de '+(unit.codigo||unit.nombre)+' antes de importar.');
- if(unit.ciclo!=null&&Number(value)!==Number(unit.ciclo))invalid('No se puede cambiar el ciclo identificado en el Word.');
- return Number(value);
-};
 const importedGroup=async({record,career,cycle,section,malla,catalogGroup},tx)=>{
  const label=section||'Único';
  let group=await one(`SELECT * FROM public.horario_grupo_importado
@@ -322,21 +352,22 @@ const importedGroup=async({record,career,cycle,section,malla,catalogGroup},tx)=>
   {grupo_academico_id:catalogGroup.id},tx,group.id);
  return group;
 };
-const importedSubject=async({record,career,code,name,cycle,malla,offer,source,catalog,sharedCodes},tx)=>{
+const importedSubject=async({record,career,code,name,cycle,malla,offer,source,catalog,sharedCodes,checkName},tx)=>{
  const normalizedCode=String(code??'').trim()||null,normalizedName=String(name??'').replace(/\s+/g,' ').trim();
  if(!normalizedName)invalid('Completa el nombre del curso '+(normalizedCode||'sin código')+' antes de importar.');
  let subject=await one(`SELECT * FROM public.horario_asignatura_importada
   WHERE periodo_id=$1 AND carrera_id=$2 AND COALESCE(ciclo,0)=COALESCE($3,0)
     AND lower(btrim(COALESCE(malla_referencia,'')))=lower(btrim(COALESCE($4,'')))
+    AND lower(btrim(nombre))=lower(btrim($6))
     AND ((codigo IS NOT NULL AND upper(btrim(codigo))=upper(btrim($5)))
       OR (NOT $7::boolean AND (codigo IS NULL OR btrim(codigo)='') AND lower(btrim(nombre))=lower(btrim($6)))) FOR UPDATE`,
   [record.periodo_id,career,cycle,malla,normalizedCode,normalizedName,Boolean(sharedCodes)],tx);
  const candidates=sharedCodes?activeCatalogMatches(catalog,normalizedCode,cycle):null;
- const match=candidates?candidates.length===1?candidates[0]:null:catalogSubject(catalog,normalizedCode,cycle,malla);
+ const candidate=candidates?candidates.length===1?candidates[0]:null:catalogSubject(catalog,normalizedCode,cycle,malla);
+ const match=checkName&&candidate&&wordKey(candidate.nombre)!==wordKey(normalizedName)?null:candidate;
  const reference=offer?.asignatura_id&&!isCpg2019(catalog,malla)?offer.asignatura_id:match?.id;
  if(reference)await registerSemesterCourse(record.periodo_id,reference,tx);
  if(subject){
-  if(!sharedCodes&&wordKey(subject.nombre)!==wordKey(normalizedName))conflict(`${normalizedCode||normalizedName} ya existe en este semestre con otro nombre. Revisa la diferencia antes de volver a importar.`);
   if((sharedCodes||isCpg2019(catalog,malla))&&subject.asignatura_id!==(match?.id??null))
    return putRow('horario_asignatura_importada',{asignatura_id:match?.id??null},tx,subject.id);
   if(!subject.asignatura_id&&match)return putRow('horario_asignatura_importada',{asignatura_id:match.id},tx,subject.id);
@@ -424,70 +455,34 @@ export const repairSharedWordCourses=(importId,{apply=false}={})=>atomic(async t
 });
 
 export const confirmImport=(period,id)=>atomic(async tx=>{
- const term=await writableImportPeriod(period,tx);const record=await recordOf(period,id,tx);if(record.confirmado)return previewFor(record,tx);
+ await writableImportPeriod(period,tx);
+ const record=await refreshDraft(await recordOf(period,id,tx));if(record.confirmado)return previewFor(record,tx);
  const preview=await previewFor(record,tx),prepared=new Map(),catalog=await wordCatalog(period,record.original.carrera_id,tx);
- const combinations=await permittedFusionsForPeriod(term,tx);
- const activeFusions=await rows('SELECT grupo,cursos FROM public.horario_fusion WHERE periodo_id=$1 AND carrera_id=$2',[period,record.original.carrera_id],tx);
-  for(const unit of preview.unidades){
+ for(const unit of preview.unidades){
    if(unit.tipo==='REFERENCIA_AULA')continue;
    if(unit.posible_duplicado)
     conflict('La asignatura y el grupo ya están registrados en este período para esta escuela. Revisa la importación duplicada.');
-   const s=unit.seleccion,cycle=unit.tipo==='TUTORIA'?(Number(s.ciclo||unit.ciclo)||null):resolvedCycle(unit,s);
-   if(unit.grupo_fuente&&s.grupo_compartido_verificado!==true)
-    invalid('Revisa '+unit.codigo+' y confirma si los grupos A y B comparten la sesión antes de importar.');
-   const section=String(s.seccion??unit.seccion??'').trim().toUpperCase();
-   if(!['','A','B'].includes(section))invalid('El grupo debe ser A, B o único.');
-   const offerIds=hasSharedCodes(unit)?[]:[...new Set((s.oferta_ids??[]).filter(Boolean).map(idOf))].sort();
-   const offers=preview.ofertas.filter(o=>offerIds.includes(String(o.id)));
-   if(offers.length!==offerIds.length)invalid('La referencia opcional al catálogo no existe en este semestre.');
-   if(offers.some(o=>o.carrera_id!==record.original.carrera_id))invalid('La referencia al catálogo debe pertenecer a la carrera importada.');
-   const codes=unit.codigos?.length?unit.codigos:[unit.codigo].filter(Boolean);
-   const occupied=activeFusions.find(fusion=>sectionKey(fusion.grupo)===sectionKey(section)&&
-    fusion.cursos.some(course=>codes.some(code=>String(code).trim().toUpperCase()===course.codigo)));
-   if(occupied)conflict(unit.codigo+': el curso y grupo ya pertenecen a una fusión de este semestre.');
-   if(offers.some(o=>cycle&&Number(o.ciclo)!==cycle))invalid(unit.codigo+': el ciclo de la referencia del catálogo no coincide con el Word.');
-   if(offers.some(o=>section&&sectionKey(o.seccion)!==sectionKey(section)))invalid(unit.codigo+': el grupo de la referencia del catálogo no coincide con el Word.');
-   if(offers.some(o=>isCpg2019(catalog,unit.malla)?catalogSubject(catalog,o.codigo,cycle,unit.malla)?.id!==o.asignatura_id:
-    unit.malla&&wordKey(o.plan)!==wordKey(unit.malla)))invalid(unit.codigo+': la malla de la referencia del catálogo no coincide con el Word.');
+   const s=unit.seleccion,cycle=Number(s.ciclo)||null,section=String(unit.seccion??'');
    const groups=preview.grupos.filter(g=>g.carrera_id===record.original.carrera_id&&Number(g.ciclo)===cycle&&
     sectionKey(g.seccion)===sectionKey(section)&&(!unit.malla||wordKey(g.malla)===wordKey(unit.malla)));
-   let catalogGroup=null;
-   if(s.grupo_id){catalogGroup=preview.grupos.find(g=>String(g.id)===String(idOf(s.grupo_id)));
-    if(!catalogGroup||catalogGroup.carrera_id!==record.original.carrera_id||Number(catalogGroup.ciclo)!==cycle||sectionKey(catalogGroup.seccion)!==sectionKey(section))
-     invalid('El grupo vinculado al catálogo no coincide con el Word.');}
-   else if(groups.length===1)catalogGroup=groups[0];
-   const group=await importedGroup({record,career:record.original.carrera_id,cycle,section,malla:unit.malla,catalogGroup},tx);
-  const teacherId=unit.revisar_docente_word?unit.revision_docente?.docente_id:s.docente_id;
-  const teacher=teacherId?preview.docentes.find(d=>String(d.docente_id)===String(teacherId)):null;
-  if(!unit.revisar_docente_word&&unit.docente_original&&
-   (!teacher||(teacherKey(teacher.nombre_completo)!==teacherKey(unit.docente_original)&&s.docente_confirmado!==true)))
-   invalid('Vincula al docente escrito en el Word con su ficha registrada: '+unit.docente_original);
-  if(!unit.revisar_docente_word&&!unit.docente_original&&teacher)invalid('Asigna los docentes pendientes después de confirmar la importación.');
-  if(unit.tipo==='TUTORIA'&&teacher)invalid('La tutoría no lleva docente.');
-   const modalidad=hasSharedCodes(unit)?'REGULAR':s.modalidad??(codes.length>1?'FUSION':'REGULAR');
-  if(!['REGULAR','FUSION','DIRIGIDO'].includes(modalidad))invalid('Modalidad inválida.');
-   if(!hasSharedCodes(unit)&&codes.length>1&&modalidad!=='FUSION')
-    invalid(unit.codigo+': revisa los códigos distintos del bloque antes de confirmar.');
-   if(modalidad==='FUSION'&&!matchesPermittedFusion(codes.map(codigo=>({codigo,carrera:catalog[0]?.escuela})),combinations))
-    invalid(unit.codigo+': la combinación no figura en el cuadro de equivalencias de esta escuela.');
-   if(s.fusion_id&&!hasSharedCodes(unit)){
-    const fusion=preview.fusiones.find(item=>item.id===idOf(s.fusion_id)&&item.habilitada);
-    if(modalidad!=='FUSION'||!fusion||fusion.cursos.length!==codes.length||!fusion.cursos.every(course=>
-     course.carrera===catalog[0]?.escuela&&codes.includes(course.codigo)))
-     invalid('La fusión seleccionada no corresponde a los códigos importados.');
-   }
-   const items=unit.tipo==='TUTORIA'?[]:(unit.asignaturas?.length?unit.asignaturas:codes.length?codes.map(code=>({codigo:code,nombre:code===unit.codigo?unit.nombre:''})):[{codigo:'',nombre:unit.nombre}]);
+   const group=await importedGroup({record,career:record.original.carrera_id,cycle,section,malla:unit.malla,
+    catalogGroup:groups.length===1?groups[0]:null},tx);
+   const teacherId=unit.revisar_docente_word?unit.revision_docente?.docente_id:s.docente_id;
+   const teacher=unit.tipo==='CLASE'&&teacherId?preview.docentes.find(d=>String(d.docente_id)===String(teacherId)):null;
+   const offers=preview.ofertas.filter(offer=>s.oferta_ids.includes(offer.id)&&Number(offer.ciclo)===cycle&&
+    sectionKey(offer.seccion)===sectionKey(section));
+   const items=unit.tipo==='TUTORIA'?[]:unit.asignaturas?.length?unit.asignaturas:[{codigo:unit.codigo||'',nombre:unit.nombre}];
    const linkedSubjects=[];
    for(const [index,item]of items.entries()){
     const itemCode=item.codigo??item.code??'';
-    const itemName=s.nombres?.[itemCode]||item.nombre||(items.length===1?unit.nombre:'');
+    const itemName=item.nombre||unit.nombre||itemCode;
     const offer=offers.find(o=>o.codigo===itemCode&&o.carrera_id===record.original.carrera_id&&(!cycle||Number(o.ciclo)===cycle));
     linkedSubjects.push(await importedSubject({record,career:record.original.carrera_id,code:itemCode,name:itemName,
-     cycle,malla:unit.malla,offer,source:item,catalog,sharedCodes:hasSharedCodes(unit)},tx));
+     cycle,malla:unit.malla,offer,source:item,catalog,sharedCodes:hasSharedCodes(unit),checkName:unit.codigo_por_verificar},tx));
     if(index>0&&linkedSubjects[index].id===linkedSubjects[index-1].id)invalid('Una asignatura aparece repetida en el mismo bloque.');
    }
    const identity=unit.tipo==='TUTORIA'?'TUTORIA|'+group.id:unit.clave;
-   const item=prepared.get(identity)??{unit,selection:s,offers,subjects:linkedSubjects,group,teacher,blocks:[],fixed:Boolean(unit.docente_original&&!unit.revisar_docente_word),cycle,section};
+   const item=prepared.get(identity)??{unit,selection:s,offers,subjects:linkedSubjects,group,teacher,blocks:[],fixed:Boolean(teacher&&!unit.revisar_docente_word),cycle,section};
   if(item.teacher&&teacher&&item.teacher.docente_id!==teacher.docente_id)invalid('La misma asignatura y grupo tiene docentes distintos.');
   if(teacher)item.teacher=teacher;
   const blocks=blocksFor(unit,s);
@@ -509,13 +504,13 @@ export const confirmImport=(period,id)=>atomic(async tx=>{
   const materia=await putRow('horario_materia',{importacion_id:record.id,periodo_id:period,clave:unit.clave,tipo:unit.tipo,estado,docente_id:teacher?.docente_id??null,
     grupo_id:null,grupo_importado_id:group.id,horas_academicas:horasAcademicas||null,
     ...(teacher&&unit.revisar_docente_word&&{disponibilidad_verificada_en:new Date()}),
-    modalidad:hasSharedCodes(unit)?'REGULAR':s.modalidad??(subjects.length>1?'FUSION':'REGULAR'),
-    fusion_id:hasSharedCodes(unit)?null:s.fusion_id||null,
+    modalidad:'REGULAR',
+    fusion_id:null,
     origen:JSON.stringify({...unit,ciclo_resuelto:item.cycle,grupo_resuelto:item.section,horas_dirigido:s.horas_dirigido})},tx);
    for(const [index,subject]of subjects.entries())await rows('INSERT INTO public.horario_materia_asignatura(materia_id,periodo_id,asignatura_importada_id,orden) VALUES($1,$2,$3,$4)',
     [materia.id,period,subject.id,index+1],tx);
   for(const offer of offers)await rows('INSERT INTO public.horario_materia_oferta(materia_id,periodo_id,oferta_id) VALUES($1,$2,$3)',[materia.id,period,offer.id],tx);
-  const unique=[...new Map(item.blocks.map(b=>[[b.dia,b.inicio,b.fin,b.ambiente_id].join('|'),b])).values()];
+  const unique=[...new Map(item.blocks.map(b=>[[b.dia,b.inicio,b.fin,b.ambiente_id,b.aula_original].join('|'),b])).values()];
   for(const b of unique){
     await putRow('sesion_horario',{periodo_id:period,tipo:unit.tipo,materia_importada_id:materia.id,
      grupo_tutoria_id:unit.tipo==='TUTORIA'?group.grupo_academico_id:null,
@@ -523,7 +518,8 @@ export const confirmImport=(period,id)=>atomic(async tx=>{
      dia:b.dia,hora_inicio:clock(b.inicio),hora_fin:clock(b.fin),excepcion:'Horario original importado de Word',excepcion_duracion:true},tx);
   }
  }
- await rows('UPDATE public.horario_importacion SET confirmado=true WHERE id=$1',[record.id],tx);
+ await rows('UPDATE public.horario_importacion SET confirmado=true,original=$2,resoluciones=$3 WHERE id=$1',
+  [record.id,JSON.stringify(record.original),JSON.stringify(record.resoluciones)],tx);
   await updatePhase(period,await phaseForSchedule(period,tx),tx);
  return previewFor({...record,confirmado:true},tx);
 });
@@ -537,7 +533,7 @@ const scheduleSlots=(period,tx)=>rows(`SELECT s.id,s.periodo_id,s.materia_import
     FROM public.asignacion_oferta x JOIN public.oferta_curso o ON o.id=x.oferta_id
     JOIN public.asignatura_semestral a ON a.id=o.asignatura_id AND a.periodo_id=o.periodo_id WHERE x.asignacion_id=ac.id),m.origen->>'nombre','Sesión') codigo,
   COALESCE(d.nombre_completo,'') docente_nombre,COALESCE(r.codigo,'') aula_nombre,s.aula_referencia,
-  COALESCE(m.tipo,s.tipo) materia_tipo,m.origen->>'nombre' materia_nombre,gi.carrera_id,c.nombre carrera_nombre,
+  COALESCE(m.tipo,s.tipo) materia_tipo,m.origen->>'nombre' materia_nombre,gi.carrera_id,c.nombre carrera_nombre,c.codigo carrera_codigo,
   (aut.sesion_id IS NOT NULL) aula_autorizada,
   ARRAY(SELECT docente_id FROM public.ocupacion_docente x WHERE x.sesion_id=s.id
     UNION SELECT s.docente_id WHERE s.docente_id IS NOT NULL
@@ -583,7 +579,7 @@ const candidateStatus=async(period,materia,teacher,sessions,contractHours,tx)=>{
  const own=sessions.filter(s=>String(s.materia_importada_id)===String(materia.id));
  const ownIds=new Set(own.map(s=>String(s.id)));
  const collisions=sessions.filter(s=>!ownIds.has(String(s.id))&&(s.docentes??[]).map(String).includes(String(teacher.docente_id))&&
-  own.some(block=>overlaps(block,s)));
+  !isPracticeBlock(s)&&own.some(block=>!isPracticeBlock(block)&&overlaps(block,s)));
  const incoming=Number(materia.horas_academicas ?? own.reduce((sum,s)=>sum+Number(s.fin)-Number(s.inicio),0));
  const assigned=(contractHours.get(teacher.docente_id)??0)
   -(String(materia.docente_id)===String(teacher.docente_id)?Number(materia.horas_academicas??0):0);
@@ -608,7 +604,9 @@ const candidateStatus=async(period,materia,teacher,sessions,contractHours,tx)=>{
   aviso_carga:loadOk?null:loadMessage,
   ...(contract&&{...contract,horas_asignadas:assigned,horas_curso:incoming}),
   motivos:[
-   collisions.length?'Tiene cruces con '+collisions.map(s=>s.codigo+' '+clock(s.inicio)+'–'+clock(s.fin)).join(', '):'',!loadOk?loadMessage:''].filter(Boolean)};
+   ...collisions.map(s=>['Cruce con '+s.codigo,s.carrera_codigo,
+    `${['Lun.','Mar.','Mié.','Jue.','Vie.','Sáb.','Dom.'][s.dia-1]??'Día '+s.dia} ${clock(s.inicio)}–${clock(s.fin)}`].filter(Boolean).join(' · ')),
+   !loadOk?loadMessage:''].filter(Boolean)};
 };
 const planWordTeachers=async(record,units,ctx,tx)=>{
  const period=record.periodo_id,career=record.original.carrera_id;
@@ -621,7 +619,7 @@ const planWordTeachers=async(record,units,ctx,tx)=>{
   const key='word:'+unit.clave;
   return unit.bloques.filter(block=>!block.horario_pendiente).map((block,index)=>({...block,
    id:key+':'+index,materia_importada_id:key,codigo:unit.codigo||unit.nombre,
-   grupos:[groupKey],aula_referencia:block.aula_original,docentes:[],materia_tipo:unit.tipo}));
+   grupos:[groupKey],aula_referencia:block.aula_original,docentes:[],materia_tipo:unit.tipo,materia_nombre:unit.nombre}));
  });
  const sessions=[...existing,...proposed];
  const byMatter=Map.groupBy(proposed,slot=>slot.materia_importada_id);
@@ -640,7 +638,7 @@ const planWordTeachers=async(record,units,ctx,tx)=>{
   else {
    const key='word:'+unit.clave,own=byMatter.get(key)??[];
    const status=await candidateStatus(period,{id:key},teacher,sessions,contractHours,tx);
-   const overlappingBlocks=own.some((block,index)=>own.slice(0,index).some(previous=>overlaps(previous,block)));
+   const overlappingBlocks=own.some((block,index)=>own.slice(0,index).some(previous=>!isPracticeBlock(block)&&!isPracticeBlock(previous)&&overlaps(previous,block)));
    const timeIssues=unit.bloques.some(block=>block.horario_pendiente)||overlappingBlocks;
    const {bloqueos,cruces}=assignmentConflicts(sessions,{id:key});
    const conflicts=[...status.motivos,...bloqueos,...cruces.filter(entry=>!entry.autorizado).map(entry=>entry.mensaje)];
@@ -694,7 +692,7 @@ const assignmentMatter=async(period,id,tx)=>{
 };
 const assignmentConflicts=(sessions,matter)=>{
  const cruces=[],bloqueos=[];
- for(const entry of scheduleConflicts(sessions)){
+ for(const entry of scheduleConflicts(sessions,matter.id)){
   const {izquierda,derecha,recursos}=entry;
   if(izquierda.materia_importada_id!==matter.id&&derecha.materia_importada_id!==matter.id)continue;
   const groups=recursos.filter(resource=>resource.tipo==='GRUPO');
@@ -814,9 +812,6 @@ export const assignImportedRoom=(period,id,body)=>atomic(async tx=>{
   [[...ids],room.id,room.codigo],tx);
  return previewFor(record,tx);
 });
-const isPracticeBlock=slot=>slot.materia_tipo==='CLASE'&&slot.carrera_id!=null&&
- /\b(?:p\s*p\s*p|practicas?\s+pre\s*profesional(?:es)?)\b/.test(wordKey(slot.materia_nombre));
-
 const persistRoomAuthorization=(block,tx)=>rows(`INSERT INTO public.horario_cruce_aula_autorizado(sesion_id,periodo_id,carrera_id)
  VALUES($1,$2,$3) ON CONFLICT(sesion_id) DO NOTHING`,[block.id,block.periodo_id,block.carrera_id],tx);
 

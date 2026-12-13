@@ -31,9 +31,9 @@ test('documento real: incluye tablas flotantes, grupos A/B y docentes sin usar c
  assert.ok(parsed.unidades.some(u=>u.docente_original.includes('Carlos')&&u.estado==='FIJO'));
  assert.ok(parsed.unidades.some(u=>u.seccion==='A'));
  assert.ok(parsed.unidades.some(u=>u.seccion==='B'));
- assert.equal(parsed.unidades.length,77);
+ assert.equal(parsed.unidades.length,78);
  assert.equal(parsed.unidades.filter(u=>u.estado==='FIJO').length,19);
- assert.equal(parsed.unidades.filter(u=>u.estado==='PENDIENTE').length,48);
+ assert.equal(parsed.unidades.filter(u=>u.estado==='PENDIENTE').length,49);
  assert.equal(parsed.unidades.filter(u=>u.tipo==='TUTORIA').length,10);
  const all=parsed.unidades.flatMap(unit=>unit.bloques.map(block=>({unit,block})));
  assert.equal(all.length,173);

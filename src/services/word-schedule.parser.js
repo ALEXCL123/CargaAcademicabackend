@@ -6,6 +6,18 @@ const children=node=>Array.from(node?.childNodes??[]).filter(n=>n.nodeType===1);
 const local=(node,name)=>node.localName===name;
 const child=(node,name)=>children(node).find(n=>local(n,name));
 const val=node=>node?.getAttributeNS(W,'val');
+const hexColor=value=>/^[0-9A-F]{6}$/i.test(value??'')?value.toUpperCase():null;
+const cellFormat=(properties,tableProperties)=>{
+ const shade=child(properties,'shd');
+ const fill=hexColor((shade??child(tableProperties,'shd'))?.getAttributeNS(W,'fill'));
+ const edges=child(properties,'tcBorders');
+ const borders=Object.fromEntries(['top','bottom','left','right'].flatMap(side=>{
+  const edge=child(edges,side)??child(edges,side==='left'?'start':side==='right'?'end':side);
+  if(!edge||!val(edge))return [];
+  return [[side,{style:val(edge),size:Number(edge.getAttributeNS(W,'sz'))||4,color:hexColor(edge.getAttributeNS(W,'color'))??'000000'}]];
+ }));
+ return {fill,borders};
+};
 export const wordKey=value=>String(value??'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 const courseCodePattern=/^[A-Z]{2,5}\d{1,4}$/;
 const sharedRowCodes=value=>{
@@ -23,6 +35,8 @@ const romans=['','I','II','III','IV','V','VI','VII','VIII','IX','X'];
 const plain=node=>{
  if(['txbxContent','drawing','pict','tbl'].includes(node.localName))return '';
  if(node.localName==='t')return node.textContent;
+ if(['br','cr'].includes(node.localName))return '\n';
+ if(node.localName==='tab')return ' ';
  return children(node).map(plain).join(node.localName==='p'?'':'');
 };
 const paragraphs=node=>children(node).filter(n=>local(n,'p')).map(plain).map(s=>s.trim()).filter(Boolean);
@@ -37,7 +51,14 @@ const findTeacher=text=>{
  const matches=[...String(text).matchAll(teacherPattern)].map(match=>({
   value:match[0].replace(/\s+(?:Aula|Grupo|Ciclo)\b.*$/iu,'').replace(/\s+/gu,' ').trim(),index:match.index,
  })).filter(match=>match.value);
- return matches[0]??null;
+ const match=matches[0];
+ if(!match)return null;
+ const source=String(text).slice(match.index);
+ const [first,...rest]=source.split('\n');
+ const surname=wordKey(first).split(' ').at(-1);
+ if(rest.length&&wordKey(rest[0])===surname&&wordKey(match.value)===wordKey(first)+' '+surname)
+  return {...match,value:first.trim()};
+ return match;
 };
 const courseName=(text,code)=>{
  const index=text.toUpperCase().indexOf(code.toUpperCase());
@@ -108,11 +129,18 @@ export const parseWordSchedule=async buffer=>{
    const headings=values(rows[0]).map(wordKey);
    if(lastGrid&&headings[1]==='codigo asignatura'&&headings[2]==='grupo'){
     const roomColumn=headings.indexOf('aula'),teacherColumn=headings.findIndex(label=>['docente','docente tutor'].includes(label));
+    const number=(row,labels)=>{
+     const value=row[headings.findIndex(label=>labels.includes(label))];
+     return /^\d+$/.test(value??'')?Number(value):null;
+    };
     lastGrid.entries=rows.slice(1).map(values).filter(row=>row[1]&&row[3]&&(lastGrid.context.native||sharedRowCodes(row[1]).length>1))
      .map(row=>({codigo:row[1].toUpperCase(),grupo:row[2],nombre:row[3],
       aula:row[roomColumn]?.replace(/^laboratorio\s+aula\s+(\d+)$/i,'Laboratorio $1')??'',
       docente:row[teacherColumn]??'',electivo:headings[4]==='requisito'&&wordKey(row[4])==='electivo',
-      ciclo:lastGrid.context.ciclo,malla:lastGrid.context.malla}));
+      ciclo:lastGrid.context.ciclo,malla:lastGrid.context.malla,
+      creditos:number(row,['creditos','cr']),teoria:number(row,['h t','ht','t']),practica:number(row,['h p','hp','p']),
+      horas_oficiales:number(row,['t h','th','h t total','total de horas','total horas']),
+      departamento:row[headings.findIndex(label=>['departamento academico','departamento'].includes(label))]??''}));
     if(lastGrid.context.native&&!lastGrid.context.supplementary)curricularEntries.push(...lastGrid.entries);
     lastGrid=null;
     return;
@@ -166,6 +194,7 @@ export const parseWordSchedule=async buffer=>{
  const units=[],warnings=[];
  for(const table of tables){
   const rowData=[],anchors=[],occupancy=[];
+  const tableProperties=child(table.rows[0]?.parentNode,'tblPr');
   let active=new Map(),column=Number(val(child(child(table.rows[0],'trPr'),'gridBefore')))||0,clockColumn=0;
   const dayColumns=new Map();
   for(const cell of children(table.rows[0]).filter(n=>local(n,'tc'))){
@@ -196,9 +225,12 @@ export const parseWordSchedule=async buffer=>{
      }else clockMerge=null;
     }else{
      const prior=active.get(col),continues=continuation&&prior?.col===col&&prior.span===span;
-     const anchor=continues?prior:{text,row:r,end:r,col,span,doubt:continuation?'La continuación vertical no tiene una celda de inicio inequívoca.':null};
+     const anchor=continues?prior:{text,row:r,end:r,col,span,format:cellFormat(properties,tableProperties),doubt:continuation?'La continuación vertical no tiene una celda de inicio inequívoca.':null};
      if(continues){
       anchor.end=r;
+      const continuationFormat=cellFormat(properties,tableProperties);
+      anchor.format.fill??=continuationFormat.fill;
+      if(continuationFormat.borders.bottom)anchor.format.borders.bottom=continuationFormat.borders.bottom;
       if(text)anchor.text=[anchor.text,text].filter(Boolean).join('\n');
      }else anchors.push(anchor);
      for(let k=0;k<span;k++){
@@ -283,13 +315,27 @@ export const parseWordSchedule=async buffer=>{
     const courseCodes=sharedCodes?sheetCodes:inferredCode?[inferredCode]:codigos;
     const title=roomReference?'Aula '+room:inferredCode||sharedCodes?nativeSubject.nombre:name;
     const identity=roomReference?'REFERENCIA_AULA|'+room:[curricularCycle,courseCodes.length>1?courseCodes.slice().sort().join('+'):courseCodes[0]||wordKey(name)||'TUTORIA',section].join('|');
-    let unit=units.find(u=>u.clave===identity);
-    if(!unit){unit={clave:identity,codigo:courseCodes[0]??'',codigos:courseCodes,
+    const key=!roomReference&&units.some(u=>u.clave===identity&&wordKey(u.malla)!==wordKey(malla))
+     ? identity+'|'+wordKey(malla) : identity;
+    const peer=units.find(u=>u.clave===key);
+    const differentTitle=peer&&courseCodes.length===1&&
+     wordKey(peer.nombre).replaceAll(' ','')!==wordKey(title).replaceAll(' ','');
+    const unitKey=differentTitle?key+'|'+wordKey(title):key;
+    let unit=units.find(u=>u.clave===unitKey);
+    if(differentTitle){peer.fuente_contradictoria=true;
+     const warning='El mismo código aparece con nombres distintos: '+title+'.';
+     if(!peer.alertas.includes(warning))peer.alertas.push(warning);
+    }
+    if(!unit){unit={clave:unitKey,codigo:courseCodes[0]??'',codigos:courseCodes,
      ...(sharedCodes&&{codigos_compartidos:true}),
-     asignaturas:sharedCodes?sheetCodes.map(codigo=>({codigo,nombre:title,creditos:nativeSubject.creditos,teoria:nativeSubject.teoria,practica:nativeSubject.practica})):inferredCode?[{codigo:inferredCode,nombre:title}]:codigos.map(codigo=>({codigo,nombre:courseName(courseText,codigo),...(codigo===code&&reference?reference:{})})),
+     asignaturas:sharedCodes?sheetCodes.map(codigo=>({codigo,nombre:title,creditos:nativeSubject.creditos,teoria:nativeSubject.teoria,practica:nativeSubject.practica})):inferredCode?[{...nativeSubject,codigo:inferredCode,nombre:title}]:codigos.map(codigo=>({codigo,nombre:courseName(courseText,codigo),...(codigo===code&&reference?reference:{})})),
      ...(sharedGroup&&{grupo_fuente:'A y B'}),
      nombre:title||code,ciclo:!table.context.fichaWord&&!table.context.native&&/laboratorio/i.test(room)?null:curricularCycle,ciclo_referencia:curricularCycle,seccion:section,malla,
      docente_original:teacher,aula_original:room,tipo:roomReference?'REFERENCIA_AULA':tutoria?'TUTORIA':'CLASE',bloques:[],alertas:[]};units.push(unit);}
+    if(differentTitle){unit.codigo_por_verificar=true;unit.fuente_contradictoria=true;
+     const warning='El código del Word también identifica '+peer.nombre+'. Verifica el código de '+title+'.';
+     if(!unit.alertas.includes(warning))unit.alertas.push(warning);
+    }
     const electiveSlot=nativeEntries.length>0&&!tutoria&&!courseCodes.length&&/^electivo\b/.test(normalizedName);
     const listedElectives=electiveSlot?nativeEntries.filter(entry=>entry.electivo):[];
     if(electiveSlot)unit.asignaturas_posibles=listedElectives.filter(entry=>courseCodePattern.test(entry.codigo))
@@ -304,16 +350,24 @@ export const parseWordSchedule=async buffer=>{
     if(note&&!unit.alertas.includes(note))unit.alertas.push(note);
     if(!sharedCodes&&codigos.length>1&&!unit.alertas.includes('La celda contiene varios códigos; confirma que corresponden a una fusión autorizada.'))
      unit.alertas.push('La celda contiene varios códigos; confirma que corresponden a una fusión autorizada.');
-    else if(title&&wordKey(unit.nombre).replaceAll(' ','')!==wordKey(title).replaceAll(' ',''))unit.alertas.push('El mismo código aparece con nombres distintos: '+name+'.');
+    else if(title&&wordKey(unit.nombre).replaceAll(' ','')!==wordKey(title).replaceAll(' ','')){
+     unit.alertas.push('El mismo código aparece con nombres distintos: '+name+'.');
+     unit.fuente_contradictoria=true;
+    }
     if((table.context.native||sharedCodes)&&!tutoria&&!roomReference){
      unit.revisar_docente_word=true;
      if(!nativeSubject)unit.ficha_docente_ambigua=true;
     }
     if(tableTeacher)unit.docente_desde_ficha=true;
     if(teacher&&!unit.docente_original)unit.docente_original=teacher;
-    if(teacher&&unit.docente_original!==teacher&&wordKey(teacher)!==wordKey(unit.docente_original))unit.alertas.push('Revisar variantes del nombre del docente: '+teacher);
+    if(teacher&&unit.docente_original!==teacher&&wordKey(teacher)!==wordKey(unit.docente_original)){
+     unit.alertas.push('Revisar variantes del nombre del docente: '+teacher);
+     unit.fuente_contradictoria=true;
+    }
     unit.bloques.push({dia:day,inicio:timingResult.inicio??null,fin:timingResult.fin??null,aula_original:room,
      ...(pendingRoom&&{aula_original:'',aula_fuente:room}),
+     fuente:{codigos:courseCodes,nombre:title||code,docente:teacher,ciclo:curricularCycle,grupo:sharedGroup?'A y B':section,malla,aula:room},
+     formato_word:{...cell.format,filas:cell.end-cell.row+1,columnas:cell.span},
      tabla:table.numero,fila:cell.row,columna:cell.col,texto:cell.text,...(doubt&&{duda_horario:doubt})});
    }
   }
@@ -337,5 +391,5 @@ export const parseWordSchedule=async buffer=>{
    electivas_paralelas:unit.clave,alertas:[],
   }));
  });
- return {sha256:createHash('sha256').update(buffer).digest('hex'),tablas:tables.length,unidades:separated,avisos:warnings};
+ return {version_lectura:4,sha256:createHash('sha256').update(buffer).digest('hex'),tablas:tables.length,unidades:separated,avisos:warnings};
 };

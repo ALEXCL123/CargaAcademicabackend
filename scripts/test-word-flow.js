@@ -2,14 +2,13 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
 import { readdir, readFile } from 'node:fs/promises';
 import { Sequelize } from 'sequelize';
 import request from 'supertest';
 import { test } from 'node:test';
 import { env } from '../src/config/env.js';
 import { makeWord } from '../test/fixtures/word.js';
-import { parseWordSchedule } from '../src/services/word-schedule.parser.js';
 
 const configuredDb = { ...env.db };
 const name = 'carga_word_' + randomBytes(5).toString('hex');
@@ -35,6 +34,12 @@ const post = (url,body,status=201) => check(api.post('/api'+url).send(body),stat
 const get = (url) => check(api.get('/api'+url),200);
 const put = (url,body,status=200) => check(api.put('/api'+url).send(body),status);
 const del = (url,body={},status=204) => check(api.delete('/api'+url).send(body),status);
+const downloadSchedule = url => api.get('/api'+url).buffer(true).parse((response,done)=>{
+  const chunks=[];
+  response.on('data',chunk=>chunks.push(chunk));
+  response.on('end',()=>done(null,Buffer.concat(chunks)));
+  response.on('error',done);
+});
 
 test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y genera carga al finalizar',async t=>{
   t.after(async()=>{
@@ -140,6 +145,13 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     .set('X-Filename','horario-prueba.docx').send(word);
   const preview=await check(upload(),200);
   assert.equal(preview.confirmado,false);
+  await t.test('lee la importación aunque una escritura tenga el bloqueo académico',async()=>{
+    await db.transaction(async tx=>{
+      await db.query('SELECT pg_advisory_xact_lock(4071322)',{transaction:tx});
+      const results=await Promise.all([1,2].map(()=>get(base+'/importaciones/'+preview.id)));
+      assert.ok(results.every(result=>result.id===preview.id&&result.unidades.length===4));
+    });
+  });
   const listedImports=await get(base+'/importaciones');
   assert.equal(String(listedImports[0].carrera_id),String(eiib.id),'La lista de importaciones debe identificar la escuela profesional.');
   assert.equal(listedImports[0].carrera_nombre,eiib.nombre);
@@ -222,6 +234,8 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
   assert.equal(alreadyAssigned.horas,4);
   assert.equal(alreadyAssigned.disponible,true);
   await changeContract(10);
+  const exportPath=base+'/horario-importado/exportar/'+eiib.id+'/';
+  await check(api.get('/api'+exportPath+'pdf'),409);
   const insufficient=await post(base+'/horario-importado/finalizar',{},409);
   assert.match(JSON.stringify(insufficient),/conflictos/);
   await changeContract(4);
@@ -229,7 +243,44 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
   assert.deepEqual(reviewed.sesiones.map(s=>[s.dia,s.hora_inicio,s.hora_fin,s.aula_referencia]),originalSlots,
     'Asignar docentes no debe mover días, horas ni aulas.');
   assert.equal(reviewed.materias.find(item=>item.id===matterFor('TST2').id).estado,'ASIGNADO');
+  const secondCycle=await JSZip.loadAsync(await makeWord());
+  const originalXml=await secondCycle.file('word/document.xml').async('string');
+  secondCycle.file('word/document.xml',originalXml.replace('CICLO: I','CICLO: II')
+    .replace(/TST1 Curso fijo|TST2 Curso pendiente|TST4 Otro curso pendiente|Dr\. Fijo Prueba/g,''));
+  const extra=await check(temporaryUpload(await secondCycle.generateAsync({type:'nodebuffer'})),200);
+  await post(base+'/importaciones/'+extra.id+'/confirmar',{},200);
   await post(base+'/horario-importado/finalizar',{},200);
+  await t.test('descarga PDF, Word y Excel del horario finalizado de la carrera',async()=>{
+    const files=await Promise.all(['pdf','docx','xlsx'].map(format=>downloadSchedule(exportPath+format)));
+    for(const [index,file] of files.entries()){
+      assert.equal(file.status,200,file.body.toString());
+      assert.match(file.headers['content-disposition'],new RegExp('horario-EIIB-2088-I\\.'+['pdf','docx','xlsx'][index]));
+    }
+    const pdf=await PDFDocument.load(files[0].body);
+    assert.ok(pdf.getPageCount()>=2);
+    const streams=pdf.context.enumerateIndirectObjects().map(([,value])=>value).filter(value=>value instanceof PDFRawStream);
+    assert.ok(streams.some(stream=>Buffer.from(decodePDFRawStream(stream).decode()).toString().includes('0.4392156862745098 0.18823529411764706 0.6274509803921569 rg')));
+    const archive=await JSZip.loadAsync(files[1].body);
+    const document=await archive.file('word/document.xml').async('string');
+    assert.match(document,/<w:tbl>/);
+    assert.match(document,/<w:vMerge w:val="restart"\/>/);
+    assert.match(document,/w:fill="7030A0"/);
+    assert.match(document,/<w:bottom w:val="double" w:sz="8" w:color="5E3214"\/>/);
+    for(const text of ['2088-I','TST1','TST4','TEST-301','Ciclo I','Ciclo II'])assert.ok(document.includes(text),text);
+    const workbook=new ExcelJS.Workbook();
+    await workbook.xlsx.load(files[2].body);
+    assert.deepEqual(workbook.worksheets.map(sheet=>sheet.name),['Ciclo I','Ciclo II']);
+    const sheet=workbook.getWorksheet('Ciclo I');
+    const monday=sheet.getColumn(2);
+    const painted=monday.values.findIndex(value=>String(value).includes('TST1'));
+    assert.ok(painted>0);
+    assert.equal(sheet.getCell(painted,2).fill.fgColor.argb,'FF7030A0');
+    assert.equal(sheet.getCell(painted+1,2).master.address,'B'+painted);
+    const data=JSON.stringify(workbook.worksheets.map(sheet=>sheet.getSheetValues()));
+    for(const text of ['2088-I','TST1','TST4','TEST-301','Disponible'])assert.ok(data.includes(text),text);
+    const other=careers.find(c=>c.codigo==='CPG');
+    await check(api.get('/api'+base+'/horario-importado/exportar/'+other.id+'/pdf'),409);
+  });
   await assert.rejects(db.query('UPDATE public.horario_materia SET docente_id=$2 WHERE id=$1',
     {bind:[matterFor('TST2').id,fixed.persona.id]}),error=>error.original?.code==='55000'||error.parent?.code==='55000');
   await assign(matterFor('TST2'),{docente_id:null},409);
@@ -254,8 +305,9 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
   assert.equal(load.docentes.find(item=>item.docente_id===fixed.persona.id).horas_asignadas,2);
 
   await del(base+'/importaciones/'+preview.id,{},409);
-  assert.equal((await get(base+'/importaciones')).length,1,'Sin confirmación especial la importación finalizada debe conservarse.');
+  assert.equal((await get(base+'/importaciones')).length,2,'Sin confirmación especial las importaciones finalizadas deben conservarse.');
   await del(base+'/importaciones/'+preview.id,{confirmar_finalizado:true});
+  await del(base+'/importaciones/'+extra.id);
   assert.equal((await get(base+'/importaciones')).length,0);
   const cleanupState=await db.query(`SELECT p.horario_estado,
     (SELECT count(*)::int FROM public.asignacion_carga a WHERE a.periodo_id=p.id) asignaciones,
@@ -312,14 +364,17 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     const preview=await check(api.post('/api'+term+'/importaciones/word?carrera_id='+eiib.id)
       .set('Content-Type','application/vnd.openxmlformats-officedocument.wordprocessingml.document').send(word),200);
     const target=preview.unidades.find(u=>u.codigo==='AEI24');
-    assert.equal(target.bloques.length,6);
+    assert.equal(target.bloques.length,3);
+    assert.equal(preview.unidades.find(u=>u.codigo_por_verificar&&u.codigo==='AEI24').bloques.length,3);
+    assert.ok(!preview.unidades.find(u=>u.codigo==='AGG3').fuente_contradictoria);
     // Aisla el curso real sin importar las otras clases del documento.
     await db.query(`UPDATE public.horario_importacion AS h
       SET original=jsonb_set(h.original,'{unidades}',(SELECT jsonb_agg(u)
         FROM jsonb_array_elements(h.original->'unidades') u WHERE u->>'clave'=$2))
       WHERE id=$1`,{bind:[preview.id,target.clave]});
 
-    const imported=await post(term+'/importaciones/'+preview.id+'/confirmar',{},200);
+    const importPath=term+'/importaciones/'+preview.id;
+    const imported=await post(importPath+'/confirmar',{},200);
     const [matter]=imported.materias;
     assert.equal(matter.origen.codigo,'AEI24');
     assert.equal(String(matter.asignaturas[0].asignatura_id),String(course.id));
@@ -332,9 +387,9 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     assert.ok(candidates.some(c=>c.tipo==='EXTERNO' && c.id===pending.id && c.departamento_id===origin.id
       && c.departamento===origin.nombre && c.disponible));
     await put(path+'/docente',{docente_id:fixed.persona.id},422);
-    await put(term+'/personal/'+fixed.persona.id,{...profile,jornada:10});
+    await put(term+'/personal/'+fixed.persona.id,{...profile,jornada:5});
     const overLimit=(await get(path+'/candidatos')).find(c=>c.id===fixed.persona.id);
-    assert.equal(overLimit.horas,11);
+    assert.equal(overLimit.horas,6);
     assert.equal(overLimit.disponible,false);
     await post(path+'/docente/validar',{docente_id:fixed.persona.id},409);
     await put(term+'/personal/'+fixed.persona.id,profile);
@@ -345,7 +400,7 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     const assigned=await choose(fixed.persona.id);
     assert.equal(assigned.materias[0].estado,'ASIGNADO');
     assert.equal(assigned.materias[0].grupo_importado_id,matter.grupo_importado_id);
-    assert.equal(assigned.sesiones.length,6);
+    assert.equal(assigned.sesiones.length,3);
     assert.ok(assigned.sesiones.every(s=>s.docente_id===fixed.persona.id));
     assert.deepEqual(slots(assigned.sesiones),slots(imported.sesiones));
     for (const teacherId of [contracted.persona.id,pending.id]) {
@@ -368,14 +423,14 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
   assert.equal(profilesAfter[0][0].total,1);
   assert.equal(oldProfilesAfter[0][0].total,0);
   assert.equal(removedPeriod.datos_globales_conservados.docentes,4);
-  await t.test('autoriza AEI81 y AEI91 por bloque y vuelve a bloquear al revocar',async()=>{
+  await t.test('asigna docentes a PPP aunque coincidan aula, día y hora',async()=>{
     const term=await post('/periodos',{nombre:'2089-I'});
     const path='/periodos/'+term.id;
     const createTeacher=(nombres)=>post(path+'/personal',{nombres,apellidos:'Prueba',tipo:'NOMBRADO',
       jornada:40,situacion:'DOCENCIA',carrera_referencia_id:eiib.id});
     await createTeacher('Dra. Rosa Luz');
     await createTeacher('Dr. Marco Luis');
-    const replacement=await createTeacher('Mg. Elena Sol');
+    await post('/catalogos/ambientes',{codigo:'TEST-301',nombre:'Aula 301',ubicacion:'Prueba',tipo:'AULA',activo:true});
     const readWord=async(kind)=>{
       const zip=await JSZip.loadAsync(await makeWord());
       let xml=await zip.file('word/document.xml').async('string');
@@ -402,49 +457,18 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     const regular=await readWord('regular');
     const review=()=>get(path+'/horario-importado/resumen');
     const finalize=(status)=>post(path+'/horario-importado/finalizar',{},status);
-    const authorize=(id,autorizado,status=200)=>put(path+'/horario-importado/bloques/'+id+'/cruce-aula',{autorizado},status);
-    const session=(data,code)=>data.sesiones.find(slot=>slot.materia_importada_id===
-      data.materias.find(matter=>matter.origen.codigo===code).id);
-    const initial=await review();
-    assert.deepEqual(initial.cruces_aula_practicas.map(block=>block.codigo).sort(),['AEI81','AEI91']);
-    for(const block of initial.cruces_aula_practicas){
-      assert.equal(block.autorizado,false);
-      assert.match(block.cruces.join(' '),/aula TEST-301 el día \d, 07:00–09:00/);
-      assert.ok(initial.conflictos.includes(block.cruces[0]));
-    }
-    assert.ok(practices.materias.every(matter=>matter.estado==='FIJO'));
-    await authorize(session(practices,'AEI99').id,true,409);
-    await authorize(session(regular,'TSA1').id,true,422);
-    await finalize(409);
-    const first=session(practices,'AEI81').id;
-    const second=session(practices,'AEI91').id;
-    const target=regular.materias.find(matter=>matter.origen.codigo==='TSA1');
+    const target=practices.materias.find(matter=>matter.origen.codigo==='AEI81');
+    const regularTeacher=regular.materias.find(matter=>matter.origen.codigo==='TSA1').docente_id;
     const assignment=path+'/materias-importadas/'+target.id+'/docente';
-    const context=await get(assignment+'/cruces');
-    assert.deepEqual(context.bloqueos,[]);
-    assert.equal(context.cruces.length,1);
-    assert.match(context.cruces[0].mensaje,/AEI81 y TSA1: cruce de aula TEST-301 el día 1, 07:00–09:00/);
-    const payload={docente_id:replacement.persona.id,docente_anterior_id:target.docente_id,confirmar:true};
-    await put(assignment,payload,409);
-    assert.equal((await get(assignment+'/cruces')).cruces[0].autorizado,false);
-    assert.equal((await get(path+'/importaciones/'+regular.id)).materias.find(m=>m.id===target.id).docente_id,target.docente_id);
-    const saved=await put(assignment,{...payload,cruces_aula_autorizados:[context.cruces[0].id]});
-    assert.equal(saved.materias.find(m=>m.id===target.id).docente_id,replacement.persona.id);
-    assert.equal((await get(assignment+'/cruces')).cruces[0].autorizado,true);
-    await authorize(second,true);
-    await authorize(first,true);
-    const allowed=await review();
-    assert.equal(allowed.cruces_aula_practicas.filter(block=>block.autorizado).length,2);
-    assert.deepEqual(allowed.conflictos,[]);
-    await authorize(first,false);
-    const revoked=await review();
-    assert.equal(revoked.cruces_aula_practicas.find(block=>block.codigo==='AEI81').autorizado,false);
-    assert.equal(revoked.cruces_aula_practicas.find(block=>block.codigo==='AEI91').autorizado,true);
-    await finalize(409);
-    await authorize(first,true);
-    const after=await get(path+'/importaciones/'+practices.id);
-    assert.deepEqual(after.sesiones,practices.sesiones);
-    assert.deepEqual(after.materias,practices.materias);
+    assert.deepEqual((await get(assignment+'/cruces')).cruces,[]);
+    const candidates=await get(path+'/materias-importadas/'+target.id+'/candidatos');
+    assert.equal(candidates.find(candidate=>candidate.id===regularTeacher).disponible,true);
+    const saved=await put(assignment,{docente_id:regularTeacher,docente_anterior_id:target.docente_id,confirmar:true});
+    const assigned=saved.sesiones.find(slot=>slot.materia_importada_id===target.id);
+    assert.equal(assigned.docente_id,regularTeacher);
+    assert.equal(assigned.practica_preprofesional,true);
+    assert.ok(assigned.ambiente_id);
+    assert.deepEqual((await review()).conflictos,[]);
     await finalize(200);
     await post(path+'/horario-importado/generar-carga',{},200);
   });
@@ -454,21 +478,11 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     const dir=new URL('../documentos/',import.meta.url);
     const file=(await readdir(dir)).find(name=>name.startsWith('Horario EIIB 2026-II')&&name.endsWith('.docx'));
     const document=await readFile(new URL(file,dir));
-    const parsed=await parseWordSchedule(document);
-    const teacherIds=new Map();
-    for(const fullName of new Set(parsed.unidades.map(unit=>unit.docente_original).filter(Boolean))){
-      const staff=await post(base+'/personal',{nombres:'Docente Word '+(teacherIds.size+1),apellidos:'Prueba',
-        tipo:'NOMBRADO',jornada:40,situacion:'DOCENCIA',carrera_referencia_id:eiib.id});
-      teacherIds.set(fullName,staff.persona.id);
-    }
     const preview=await check(api.post('/api'+base+'/importaciones/word?carrera_id='+eiib.id)
       .set('Content-Type','application/vnd.openxmlformats-officedocument.wordprocessingml.document')
       .set('X-Filename','EIIB.docx').send(document),200);
     const url=base+'/importaciones/'+preview.id;
-    const resolutions=Object.fromEntries(preview.unidades.filter(u=>u.ciclo==null||u.docente_original)
-      .map(u=>[u.clave,{...u.seleccion,ciclo:u.ciclo??u.ciclo_referencia,
-        docente_id:teacherIds.get(u.docente_original)??'',docente_confirmado:Boolean(u.docente_original)}]));
-    const ready=Object.keys(resolutions).length?await put(url,{resoluciones:resolutions}):preview;
+    const ready=preview;
     const confirmed=await post(url+'/confirmar',{},200);
     const tuple=(code,cycle,group,day,start,end,room)=>JSON.stringify([code,Number(cycle),group,day,start,end,room]);
     const expected=ready.unidades.flatMap(u=>u.bloques.map(b=>tuple(u.codigo,u.seleccion.ciclo||u.ciclo,
@@ -479,10 +493,73 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     });
     assert.equal(expected.length,173);
     assert.deepEqual(actual.sort(),expected.sort());
+    const arts=confirmed.materias.find(m=>m.origen.codigo==='AEI24'&&/ARTE Y FOLKLORE/.test(m.origen.nombre));
+    const stored=confirmed.materias.find(m=>m.origen.codigo==='AEI24'&&m.origen.nombre==='LENGUAJE');
+    assert.notEqual(arts.asignaturas[0].id,stored.asignaturas[0].id);
+    assert.equal(arts.asignaturas[0].codigo,'AEI24');
+    assert.equal(arts.asignaturas[0].asignatura_id,null);
+    const practice=confirmed.materias.find(m=>m.origen.codigo==='AEI91');
+    assert.equal(practice.docente_id,null);
+    assert.ok(practice.origen.bloques.some(b=>b.fuente.docente==='Dra. Amalia T'));
+    const original=ready.unidades.find(u=>u.codigo==='AEI24');
+    assert.deepEqual(stored.origen.bloques.map(b=>b.fuente),original.bloques.map(b=>b.fuente));
     const triad=confirmed.sesiones.filter(b=>b.dia===3&&b.aula_referencia==='302')
       .map(b=>[confirmed.materias.find(m=>m.id===b.materia_importada_id).origen.codigo,b.inicio,b.fin])
       .filter(([code])=>['AEI67','AEI62','AEI63'].includes(code)).sort((left,right)=>left[1]-right[1]);
     assert.deepEqual(triad,[['AEI67',14,17],['AEI62',17,18],['AEI63',18,20]]);
+  });
+  await t.test('elimina un Word confirmado y recrea el semestre sin recuperar archivos ni correcciones',async()=>{
+    const name='2098-I';
+    const term=await post('/periodos',{nombre:name});
+    const base='/periodos/'+term.id;
+    const cpg=(await get('/catalogos/carreras')).items.find(c=>c.codigo==='CPG');
+    const path=process.env.TEST_CPG_WORD;
+    const fixture=path?await readFile(path):await makeWord();
+    const upload=(period,buffer,filename)=>check(api.post('/api/periodos/'+period+'/importaciones/word?carrera_id='+cpg.id)
+      .set('Content-Type','application/vnd.openxmlformats-officedocument.wordprocessingml.document').set('X-Filename',filename).send(buffer),200);
+    const preview=await upload(term.id,fixture,'CPG.docx');
+    const url=base+'/importaciones/'+preview.id;
+    if(path){
+      assert.deepEqual([...new Set(preview.unidades.map(u=>u.ciclo).filter(Boolean))].sort((a,b)=>a-b),[1,2,3,4,5,6,7,8,9,10]);
+      const target=preview.unidades.find(u=>u.codigo==='AGG13'&&u.ciclo===1);
+      assert.ok(target.bloques.every(b=>/201/.test(b.aula_original)));
+      assert.equal(Number(target.asignaturas[0].creditos),3);
+      const reviewed=preview;
+      const confirmed=await post(url+'/confirmar',{},200);
+      const expected=reviewed.unidades.filter(u=>u.tipo!=='REFERENCIA_AULA').flatMap(u=>u.bloques.map(b=>JSON.stringify([
+        u.codigo,Number(u.seleccion.ciclo||u.ciclo),u.seleccion.seccion||'',b.dia,b.inicio,b.fin,b.aula_original||'',
+      ]))).sort();
+      const actual=confirmed.sesiones.map(b=>{
+        const m=confirmed.materias.find(m=>m.id===b.materia_importada_id);
+        return JSON.stringify([m.origen.codigo,Number(m.grupo_ciclo),m.grupo_seccion||'',b.dia,b.inicio,b.fin,b.aula_referencia||'']);
+      }).sort();
+      assert.deepEqual(actual,expected);
+      assert.ok(confirmed.sesiones.some(b=>b.aula_referencia==='403'));
+    }
+    const otherFile=await JSZip.loadAsync(await makeWord());
+    otherFile.file('test-marker.txt','second-upload');
+    const second=await upload(term.id,await otherFile.generateAsync({type:'nodebuffer'}),'segundo.docx');
+    assert.notEqual(preview.id,second.id);
+    await del(url);
+    await check(api.get('/api'+url),404);
+    assert.deepEqual((await get(base+'/importaciones')).map(a=>a.id),[second.id]);
+    const impact=await get(base+'/impacto-eliminacion');
+    await del(base,{revision:impact.revision,nombre:name});
+    const [tables]=await db.query(`SELECT table_name FROM information_schema.columns
+      WHERE table_schema='public' AND column_name='periodo_id' AND table_name IN (
+        SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'
+      )`);
+    for(const {table_name} of tables){
+      const [[row]]=await db.query('SELECT count(*)::int total FROM public.'+db.getQueryInterface().quoteIdentifier(table_name)+
+        ' WHERE periodo_id=$1',{bind:[term.id]});
+      assert.equal(row.total,0,table_name);
+    }
+    const recreated=await post('/periodos',{nombre:name});
+    assert.notEqual(recreated.id,term.id);
+    assert.deepEqual(await get('/periodos/'+recreated.id+'/importaciones'),[]);
+    const fresh=await upload(recreated.id,fixture,'CPG.docx');
+    assert.notEqual(fresh.id,preview.id);
+    assert.ok(fresh.unidades.every(u=>u.seleccion.fuente_revisada!==true));
   });
   await t.test('bloquea una celda sin hora y confirma solo después de resolverla',async()=>{
     const term=await post('/periodos',{nombre:'2091-I'});
@@ -592,7 +669,15 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     assert.ok(!after.sesiones.some(item=>item.materia_importada_id===side.id));
     assert.equal(after.materias.find(item=>item.id===third.id).fusion_programada.length,3);
 
+    const provisional=(await get(root+'/carga')).docentes.find(d=>d.docente_id===fixed.persona.id);
+    assert.equal(provisional.horas_asignadas,4);
+    assert.equal(provisional.asignaciones.some(a=>a.ofertas.some(o=>o.codigo==='EI501')),false);
+    assert.equal(provisional.asignaciones.filter(a=>a.fusion_programada?.length).length,2);
     await post(root+'/horario-importado/finalizar',{},200);
+    const exported=await downloadSchedule(root+'/horario-importado/exportar/'+eiib.id+'/docx');
+    assert.equal(exported.status,200);
+    const scheduleDoc=await (await JSZip.loadAsync(exported.body)).file('word/document.xml').async('string');
+    assert.ok(['Fusionado','EI101','EI102','EI501'].every(value=>scheduleDoc.includes(value)));
     await post(root+'/horario-importado/generar-carga',{},200);
     await post(root+'/horario-importado/generar-carga',{},200);
     const report=await get(root+'/reportes/carga');
@@ -680,6 +765,9 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     const review=()=>get(root+'/horario-importado/resumen');
     const teacherSummary=async()=> (await review()).docentes.find(item=>item.id===teacher.persona.id);
     assert.equal((await teacherSummary()).horas,16);
+    const provisionalTeacher=async()=> (await get(root+'/carga')).docentes.find(item=>item.docente_id===teacher.persona.id);
+    assert.equal((await provisionalTeacher()).horas_asignadas,16);
+    assert.equal((await get(root+'/carga')).flujo_horario.carga_generada,false);
     assert.match((await review()).conflictos.join(' '),/Faltan 2 h/);
     await post(root+'/horario-importado/finalizar',{},409);
     const path=root+'/cursos-dirigidos/'+eiib.id;
@@ -692,9 +780,13 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
     assert.equal(created.horas,2);
     assert.equal((await put(path+'/'+created.id,payload)).horas,2);
     assert.equal((await teacherSummary()).horas,18);
+    const projected=await provisionalTeacher();
+    assert.equal(projected.horas_asignadas,18);
+    assert.equal(projected.asignaciones.filter(a=>a.modalidad==='DIRIGIDO').length,1);
     assert.deepEqual((await review()).conflictos,[]);
     await del(path+'/'+created.id);
     assert.equal((await teacherSummary()).horas,16);
+    assert.equal((await provisionalTeacher()).horas_asignadas,16);
     const registered=await post(path,payload);
     assert.deepEqual((await get(imported)).sesiones,confirmed.sesiones);
     await post(root+'/horario-importado/finalizar',{},200);

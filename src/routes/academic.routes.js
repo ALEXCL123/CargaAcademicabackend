@@ -21,6 +21,7 @@ router.post('/periodos/:period/materias-importadas/:id/docente/validar',c.valida
 router.put('/periodos/:period/materias-importadas/:id/docente',c.assignImported);
 router.put('/periodos/:period/materias-importadas/:id/aula',c.assignImportedRoom);
 router.get('/periodos/:period/horario-importado/resumen',c.reviewImported);
+router.get('/periodos/:period/horario-importado/exportar/:career/:format',c.exportFinalSchedule);
 router.put('/periodos/:period/horario-importado/bloques/:id/cruce-aula',c.authorizeImportedRoom);
 router.post('/periodos/:period/horario-importado/finalizar',c.finalizeImported);
 router.post('/periodos/:period/horario-importado/generar-carga',c.generateImported);
