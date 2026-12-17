@@ -13,8 +13,15 @@ import * as externalStaff from '../services/external-staff.service.js';
 import { deleteTeacher, inspectTeacherDeletion } from '../services/teacher-deletion.service.js';
 import { checkTeacherIdentity } from '../services/teacher-identity.service.js';
 import * as imported from '../services/imported-schedule.service.js';
+import { storeTemporaryDownload } from '../services/storage-word.service.js';
 
-const send = (res, content, mime, filename) => res.type(mime).attachment(filename).send(content);
+const send = async (res, content, mime, filename) => {
+  if (process.env.VERCEL === '1' && content.length > 3 * 1024 * 1024) {
+    const url = await storeTemporaryDownload(content, mime, filename);
+    return res.set('Cache-Control', 'no-store').json({ url });
+  }
+  return res.type(mime).attachment(filename).send(content);
+};
 export const config = async (req,res) => res.json(await catalog.getConfig());
 export const editConfig = async (req,res) => res.json(await catalog.saveConfig(req.body));
 export const periods = async (req,res) => res.json(await catalog.listPeriods());
@@ -96,7 +103,7 @@ export const previewSchedule = async (req,res) => res.json(await reports.schedul
 export const exportFinalSchedule = async (req,res) => {
  const file=await reports.exportFinalSchedule(req.params.period,req.params.career,req.params.format);
  res.set('Cache-Control','no-store');
- send(res,file.bytes,file.mime,file.name);
+ return send(res,file.bytes,file.mime,file.name);
 };
 export const exportSchedule = async (req,res) => send(res,await reports.exportSchedule(req.params.period,req.params.career,req.body?.documentos,req.body?.posicion),'application/pdf','horarios.pdf');
 

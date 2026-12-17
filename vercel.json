@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "express",
+  "crons": [{ "path": "/api/internal/storage-cleanup", "schedule": "0 3 * * *" }],
+  "functions": {
+    "src/app.js": {
+      "includeFiles": "src/services/schedule.worker.js",
+      "maxDuration": 60
+    }
+  }
+}

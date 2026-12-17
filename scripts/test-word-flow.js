@@ -124,6 +124,66 @@ test('flujo Word: importa sin duplicar, fija horarios, asigna manualmente y gene
   const changeContract=jornada=>put(base+'/personal/'+candidate.persona.id,{...contractedProfile,condicion:'C '+jornada+' Hrs'});
   assert.equal((await get(base+'/carga')).ofertas.length,0);
 
+  await t.test('Storage simulado procesa Word real y elimina el objeto', async () => {
+    process.env.SUPABASE_URL = 'https://storage.example.com';
+    process.env.SUPABASE_SERVICE_KEY = 'clave-prueba';
+    process.env.SUPABASE_STORAGE_BUCKET = 'daecp-word-temporal';
+    process.env.SUPABASE_DOWNLOAD_BUCKET = 'daecp-descargas-temporal';
+    process.env.STORAGE_TICKET_SECRET = 'secreto-temporal-de-prueba-de-32-caracteres';
+    const originalFetch = globalThis.fetch;
+    const objects = new Map();
+    globalThis.fetch = async (url, options = {}) => {
+      const parsed = new URL(url);
+      const method = options.method || 'GET';
+      if (method === 'POST' && parsed.pathname.includes('/object/upload/sign/')) return Response.json({ token: 'prueba' });
+      if (method === 'POST' && parsed.pathname.includes('/object/sign/')) return Response.json({ signedURL:'/object/sign/daecp-descargas-temporal/export/test?token=prueba' });
+      if (method === 'POST' && parsed.pathname.includes('/object/daecp-descargas-temporal/')) return Response.json({});
+      if (method === 'PUT') { objects.set(parsed.pathname.split('/').slice(-2).join('/'), Buffer.from(options.body)); return Response.json({}); }
+      if (method === 'DELETE') { for (const key of JSON.parse(options.body).prefixes) objects.delete(key); return Response.json({}); }
+      const bytes = objects.get(parsed.pathname.split('/').slice(-2).join('/'));
+      return bytes ? new Response(bytes) : new Response('', { status: 404 });
+    };
+    try {
+      const file = await makeWord('storage-simulado');
+      const url = base + '/importaciones/word';
+      await check(request(app).post('/api'+url+'/firma').send({name:'horario.docx',size:file.length,career:eiib.id}),401);
+      const signed = await post(url+'/firma',{name:'horario.docx',size:file.length,career:eiib.id},200);
+      await globalThis.fetch(signed.uploadUrl,{method:'PUT',body:file,headers:{'Content-Type':signed.contentType}});
+      const { processWord } = await import('../src/services/storage-word.service.js');
+      await assert.rejects(processWord({params:{period:String(period.id)},operator:{usuario:'otro-usuario'},body:{ticket:signed.ticket}}));
+      const result = await post(url+'/procesar',{ticket:signed.ticket},200);
+      assert.equal(result.confirmado,false);
+      assert.equal(objects.size,0);
+      await del(base+'/importaciones/'+result.id);
+      const document = await post('/catalogos/documentos', { tipo:'OTRO', numero:'PDF-STORAGE-PRUEBA' });
+      const pdf = await PDFDocument.create();
+      pdf.addPage();
+      const pdfBytes = Buffer.from(await pdf.save());
+      const pdfPath = '/documentos/'+document.id+'/pdf';
+      await check(request(app).post('/api'+pdfPath+'/firma').send({name:'documento.pdf',size:pdfBytes.length}),401);
+      const signedPdf = await post(pdfPath+'/firma',{name:'documento.pdf',size:pdfBytes.length},200);
+      await globalThis.fetch(signedPdf.uploadUrl,{method:'PUT',body:pdfBytes,headers:{'Content-Type':signedPdf.contentType}});
+      await check(api.post('/api/documentos/999999/pdf/procesar').send({ticket:signedPdf.ticket}),422);
+      const stored = await post(pdfPath+'/procesar',{ticket:signedPdf.ticket},200);
+      assert.equal(String(stored.id),String(document.id));
+      assert.equal(objects.size,0);
+      const [[savedPdf]] = await db.query('SELECT octet_length(contenido_pdf) AS size FROM public.documento WHERE id=$1',{bind:[document.id]});
+      assert.equal(savedPdf.size,pdfBytes.length);
+      const previousVercel = process.env.VERCEL;
+      try {
+        process.env.VERCEL='1';
+        const largePdf=Buffer.concat([pdfBytes,Buffer.alloc(3*1024*1024)]);
+        await db.query('UPDATE public.documento SET contenido_pdf=$1 WHERE id=$2',{bind:[largePdf,document.id]});
+        const download = await check(api.get('/api'+pdfPath),200);
+        assert.match(download.url,/^https:\/\/storage\.example\.com\/storage\/v1\/object\/sign\//);
+        await check(request(app).get('/api'+pdfPath),401);
+      } finally {
+        if (previousVercel === undefined) delete process.env.VERCEL;
+        else process.env.VERCEL = previousVercel;
+      }
+    } finally { globalThis.fetch = originalFetch; }
+  });
+
   // Dos importaciones distintas en el mismo semestre: borrar una debe dejar intacta la otra.
   const temporaryUpload=word=>api.post('/api'+base+'/importaciones/word?carrera_id='+eiib.id)
     .set('Content-Type','application/vnd.openxmlformats-officedocument.wordprocessingml.document')

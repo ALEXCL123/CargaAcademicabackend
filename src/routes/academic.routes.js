@@ -1,6 +1,7 @@
 import express, { Router } from 'express';
 import * as c from '../controllers/academic.controller.js';
 import { requireSession } from './auth.routes.js';
+import { authorizeWord, processWord, authorizePdf, processPdf } from '../services/storage-word.service.js';
 
 const router = Router();
 router.use(['/configuracion','/periodos','/catalogos','/documentos'],requireSession);
@@ -10,6 +11,8 @@ router.get('/catalogos/especialidades/datos',c.specialtyData);
 router.post('/catalogos/especialidades/nueva',c.saveSpecialty);
 router.put('/catalogos/especialidades/:entity/:id',c.linkSpecialties);
 router.get('/periodos/:period/importaciones',c.imports);
+router.post('/periodos/:period/importaciones/word/firma', async (req,res) => res.json(await authorizeWord(req)));
+router.post('/periodos/:period/importaciones/word/procesar', async (req,res) => res.json(await processWord(req)));
 router.post('/periodos/:period/importaciones/word',express.raw({type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',limit:'8mb'}),c.importWord);
 router.get('/periodos/:period/importaciones/:id',c.readImport);
 router.delete('/periodos/:period/importaciones/:id',c.removeImport);
@@ -49,6 +52,8 @@ router.get('/catalogos/:resource/:id',c.detail);
 router.put('/catalogos/:resource/:id',c.save);
 router.delete('/catalogos/:resource/:id',c.remove);
 router.get('/documentos/:id/pdf',c.readPdf);
+router.post('/documentos/:id/pdf/firma', async (req,res) => res.json(await authorizePdf(req)));
+router.post('/documentos/:id/pdf/procesar', async (req,res) => res.json(await processPdf(req)));
 router.put('/documentos/:id/pdf',express.raw({ type:'application/pdf', limit:'10mb' }),c.uploadPdf);
 router.post('/periodos/:period/personal',c.staff);
 router.put('/periodos/:period/personal/:id',c.staff);

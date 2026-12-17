@@ -7,8 +7,9 @@ const sequelize = new Sequelize(env.db.name, env.db.user, env.db.password, {
   port: env.db.port ?? 5432,
   logging: false,
   retry: { max: 0 },
-  pool: { max: 5, min: 0, acquire: 5000, idle: 10000 },
+  pool: { max: env.db.ssl ? 1 : 5, min: 0, acquire: 5000, idle: 10000 },
   dialectOptions: {
+    ...(env.db.ssl ? { ssl: { rejectUnauthorized: true, ...(env.db.sslCa ? { ca: env.db.sslCa } : {}) } } : {}),
     connectionTimeoutMillis: 5000,
     statement_timeout: 5000,
   },

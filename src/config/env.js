@@ -22,6 +22,8 @@ export const env = {
     name: process.env.DB_NAME?.trim() || 'carga_academica',
     user: process.env.DB_USER?.trim() || '',
     password: process.env.DB_PASSWORD || '',
+    ssl: process.env.DB_SSL === 'true',
+    sslCa: process.env.DB_SSL_CA?.replace(/\\n/g, '\n') || '',
   },
 };
 

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import db from '../config/db.js';
 import { atomic, conflict, idOf, invalid, notFound, one, periodOf, putRow, rows } from './database.js';
@@ -126,12 +126,16 @@ const scopeFor = (scope, ctx) => {
 };
 const version = (ctx) => createHash('sha256').update(JSON.stringify(ctx)).digest('hex');
 const executionLimit = () => Math.min(15000,Math.max(500,Number(process.env.SCHEDULE_TIMEOUT_MS) || 2500));
-let generating = false;
 
 export const proposeSchedule = async (period, body) => {
   await protectImportedSchedule(period);
-  if (generating) conflict('Ya se está generando una propuesta. Espera a que termine.');
-  generating = true;
+  const lockToken = randomUUID();
+  const lock = await one(`INSERT INTO public.generacion_horario_bloqueo (id, token, vence)
+    VALUES (1, $1, now() + interval '60 seconds')
+    ON CONFLICT (id) DO UPDATE SET token = EXCLUDED.token, vence = EXCLUDED.vence
+    WHERE generacion_horario_bloqueo.vence <= now()
+    RETURNING id`, [lockToken]);
+  if (!lock) conflict('Ya se está generando una propuesta. Espera a que termine.');
   try {
     const ctx = await db.transaction({ isolationLevel: 'REPEATABLE READ', readOnly: true }, async (tx) => {
       await periodOf(period,tx,true);
@@ -157,7 +161,9 @@ export const proposeSchedule = async (period, body) => {
       });
     });
     return { ...result, alcance: scope, version: version(ctx) };
-  } finally { generating = false; }
+  } finally {
+    await rows('DELETE FROM public.generacion_horario_bloqueo WHERE id=1 AND token=$1', [lockToken]);
+  }
 };
 
 export const applySchedule = (period, body) => atomic(async (tx) => {

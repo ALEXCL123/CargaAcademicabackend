@@ -6,21 +6,21 @@ const cookie = 'carga_sesion';
 const lifetime = 8 * 60 * 60 * 1000;
 const digest = (token) => createHash('sha256').update(token).digest('hex');
 const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/' };
-const attempts = new Map();
 const attemptLimit = 8;
-const attemptWindow = 15 * 60 * 1000;
 const absentHash = await hashPassword(randomBytes(32).toString('hex'));
 
 const getToken = (req) => req.headers.cookie?.split(';').map((part) => part.trim()).find((part) => part.startsWith(cookie + '='))?.slice(cookie.length + 1);
-const checkAttempts = (ip) => {
-  const now = Date.now();
-  for (const [key, value] of attempts) if (value.expiry <= now) attempts.delete(key);
-  const entry = attempts.get(ip) || { expiry: now + attemptWindow, count: 0 };
-  if (entry.count >= attemptLimit || (!attempts.has(ip) && attempts.size >= 2000)) {
+const checkAttempts = async (key) => {
+  await rows('DELETE FROM public.intento_acceso WHERE vence <= now()', []);
+  const entry = await one(`INSERT INTO public.intento_acceso (clave, intentos, vence)
+    VALUES ($1, 1, now() + interval '15 minutes')
+    ON CONFLICT (clave) DO UPDATE SET
+      intentos = CASE WHEN intento_acceso.vence <= now() THEN 1 ELSE intento_acceso.intentos + 1 END,
+      vence = CASE WHEN intento_acceso.vence <= now() THEN now() + interval '15 minutes' ELSE intento_acceso.vence END
+    RETURNING intentos`, [digest(key)]);
+  if (entry.intentos > attemptLimit) {
     fail(429, 'LOGIN_LIMIT', 'Demasiados intentos. Vuelve a intentar en unos minutos.');
   }
-  entry.count += 1;
-  attempts.set(ip, entry);
 };
 
 const validUsername = (username) => {
@@ -56,7 +56,7 @@ export const login = async (req, res) => {
   const { usuario, password } = req.body || {};
   if (typeof usuario !== 'string' || !usuario.trim() || [...usuario.trim()].length > 60 ||
       typeof password !== 'string' || !password || password.length > 256) invalid('Escribe el usuario y la contraseña.');
-  checkAttempts(req.ip);
+  await checkAttempts(req.ip || 'desconocida');
   const account = await one('SELECT id,nombre_usuario,password_hash,activo FROM public.usuario WHERE nombre_usuario=$1', [usuario.trim()]);
   const match = await verifyPassword(password, account?.password_hash ?? absentHash);
   if (!match || !account?.activo) fail(401, 'INVALID_LOGIN', 'Usuario o contraseña incorrectos, o cuenta inactiva.');
@@ -72,7 +72,7 @@ export const login = async (req, res) => {
       [digest(token), account.id, new Date(Date.now() + lifetime)], transaction);
     return current;
   });
-  attempts.delete(req.ip);
+  await rows('DELETE FROM public.intento_acceso WHERE clave=$1', [digest(req.ip || 'desconocida')]);
   res.cookie(cookie, token, { ...cookieOptions, maxAge: lifetime });
   return profile;
 };
@@ -114,7 +114,7 @@ export const changePassword = async (req, res) => {
   if (nueva !== confirmacion) invalid('La nueva contraseña y su confirmación deben coincidir.');
 
   const key = 'password:' + id;
-  checkAttempts(key);
+  await checkAttempts(key);
   const account = await one('SELECT password_hash FROM public.usuario WHERE id=$1', [id]);
   if (!account || !await verifyPassword(actual, account.password_hash)) {
     invalid('La contraseña actual es incorrecta.');
@@ -129,7 +129,7 @@ export const changePassword = async (req, res) => {
     if (!changed) fail(409, 'PASSWORD_CHANGED', 'La contraseña cambió. Vuelve a iniciar sesión.');
     await rows('DELETE FROM public.usuario_sesion WHERE usuario_id=$1', [id], transaction);
   });
-  attempts.delete(key);
+  await rows('DELETE FROM public.intento_acceso WHERE clave=$1', [digest(key)]);
   res.clearCookie(cookie, cookieOptions);
 };
 
