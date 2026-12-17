@@ -4,9 +4,26 @@ export const notFound = (req, res, next) => {
   next(new HttpError(404, 'NOT_FOUND', 'La ruta solicitada no existe.'));
 };
 
+const diagnostic = (error) => {
+  const knownCodes = new Set(['28P01', '28000', '42P01', '3F000', '42703', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID']);
+  const knownNames = new Set(['Error', 'SequelizeConnectionError', 'SequelizeConnectionRefusedError', 'SequelizeAccessDeniedError', 'SequelizeHostNotFoundError', 'SequelizeHostNotReachableError', 'SequelizeConnectionTimedOutError', 'SequelizeDatabaseError', 'SequelizeConnectionAcquireTimeoutError']);
+  const detail = (item) => {
+    if (!item || typeof item !== 'object') return null;
+    const code = knownCodes.has(item.code) ? item.code : null;
+    const name = knownNames.has(item.name) ? item.name : 'Error';
+    let message = 'Error interno; detalles sensibles omitidos.';
+    if (code === '28P01' || code === '28000') message = 'Autenticación PostgreSQL rechazada.';
+    else if (['42P01', '3F000', '42703'].includes(code)) message = 'Falta una tabla, esquema o columna en PostgreSQL.';
+    else if (code && /CERT|ISSUER|SIGNATURE/.test(code)) message = 'Falló la verificación TLS del servidor PostgreSQL.';
+    else if (['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)) message = 'Falló la conexión con PostgreSQL.';
+    return { name, code, message };
+  };
+  return { error: detail(error), cause: detail(error?.original ?? error?.parent ?? error?.cause) };
+};
 export const errorHandler = (error, req, res, next) => {
   if (res.headersSent) return next(error);
 
+  const originalError = error;
   const pg = error.original?.code;
   if (pg === '23505') error = new HttpError(409, 'DUPLICATE', 'Ya existe un registro con esos datos.');
   if (pg === '23503') error = new HttpError(409, 'REFERENCE_CONFLICT', 'El registro está vinculado a otros datos o la referencia seleccionada no existe.');
@@ -27,7 +44,7 @@ export const errorHandler = (error, req, res, next) => {
         : 'Ocurrió un error interno en el servidor.';
 
   // Nunca registrar el objeto de error: puede contener credenciales del driver.
-  if (status >= 500) console.error(`[API] ${code}`);
+  if (status >= 500) console.error(`[API] ${code}`, diagnostic(originalError));
 
   return res.status(status).json({
     ok: false,
