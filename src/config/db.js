@@ -1,8 +1,10 @@
 import { Sequelize } from 'sequelize';
+import pg from 'pg';
 import { env } from './env.js';
 
 const sequelize = new Sequelize(env.db.name, env.db.user, env.db.password, {
   dialect: 'postgres',
+  dialectModule: pg,
   host: env.db.host,
   port: env.db.port ?? 5432,
   logging: false,
